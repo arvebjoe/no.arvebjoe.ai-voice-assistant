@@ -48,3 +48,22 @@ until that branch lands on `main`.
 
 Any new feedback clip should be added here, wired into `sound-urls.mts`, and
 listed in the table above.
+
+## Sound examples (`examples/`)
+
+`examples/animals/<key>.flac` and `examples/instruments/<key>.flac` are the
+recordings behind the `play_sound_example` tool (*"what sound does a cow
+make?"*, *"what does a cello sound like?"*). The catalogue, and with it the
+tool's enum, is `SOUND_EXAMPLES` in
+[`src/helpers/sound-examples.mts`](../src/helpers/sound-examples.mts). A key
+there must have a file here, and the other way round.
+
+- **Format:** 24 kHz mono FLAC, the reply pipeline's own format. The clip is
+  spliced onto the end of the reply PCM, so it leaves the device the same way the
+  reply does: announce, in-band, or MP3 for a Flow.
+- **Shape:** 250 ms of leading silence (a breath after the spoken lead-in), then
+  at most ~5 s of the loudest part of the source. RMS-normalized to about
+  −18 dBFS with a −1 dBFS peak cap, 20 ms fade-in and 300 ms fade-out.
+- **Sources:** Wikimedia Commons only, and only CC0, public domain, CC BY or
+  CC BY-SA. Every file is credited in [`examples/CREDITS.md`](examples/CREDITS.md).
+  When you replace a clip, update its line there too.

@@ -24,6 +24,7 @@ import { Pcm16kTo24k } from '../helpers/Pcm16kTo24k.mjs';
 import { GeoHelper } from '../helpers/geo-helper.mjs';
 import { WeatherHelper } from '../helpers/weather-helper.mjs';
 import { getAppServices } from '../helpers/app-services.mjs';
+import { loadSoundExample } from '../helpers/sound-examples.mjs';
 
 
 // Reply files handed to a Flow are encoded at 48 kHz rather than our native
@@ -408,6 +409,15 @@ export default abstract class VoiceAssistantDevice extends Homey.Device {
     // this satellite while a play_media is still resolving server-side.
     this.toolManager.setInterimSpeak((text) => {
       this.speakText(text).catch((err) => this.logger.error('Interim acknowledgement failed', err));
+    });
+
+    // "What does a cow sound like?" — the tool loads the clip and it plays
+    // right after the model's spoken lead-in (spliced onto the reply audio).
+    this.toolManager.setSoundExamplePlayer(async (key) => {
+      const clip = await loadSoundExample(key);
+      this.audioOutput.appendAfterReply(clip.pcm);
+      this.convo.info(`Sound example "${key}" queued after the reply (${clip.durationMs} ms)`, 'TOOL');
+      return { durationMs: clip.durationMs };
     });
 
     // Initialize the voice/LLM provider (via the factory, selected by the
@@ -1539,6 +1549,11 @@ export default abstract class VoiceAssistantDevice extends Homey.Device {
       const weatherActive = this.toolManager.isWeatherActive();
       if (this.toolManager.refreshWeatherTools() !== weatherActive) {
         this.logger.info(`Weather ${!weatherActive ? 'enabled' : 'disabled'}, updating agent.`);
+        needRestart = true;
+      }
+      const soundExamplesActive = this.toolManager.areSoundExamplesActive();
+      if (this.toolManager.refreshSoundExampleTools() !== soundExamplesActive) {
+        this.logger.info(`Sound examples ${!soundExamplesActive ? 'enabled' : 'disabled'}, updating agent.`);
         needRestart = true;
       }
       const webSearchActive = this.toolManager.isWebSearchActive();

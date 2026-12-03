@@ -238,4 +238,54 @@ describe('AudioOutputPipeline', () => {
             expect(p.replies[0]).toEqual({ mode: 'announce', silent: true });
         });
     });
+
+    describe('appendAfterReply (sound examples)', () => {
+        it('feeds the queued clip into the segmenter after the reply, just before the flush', () => {
+            const p = makePipeline();
+            const calls: string[] = [];
+            vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { calls.push(`feed:${b[0]}`); });
+            vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => { calls.push('flush'); });
+            p.pipeline.beginTurn('announce');
+            p.pipeline.feed(chunk(1));          // the model's lead-in
+            p.pipeline.appendAfterReply(chunk(9)); // the clip, queued mid-reply
+            p.pipeline.feed(chunk(2));
+            p.pipeline.flush();
+            expect(calls).toEqual(['feed:1', 'feed:2', 'feed:9', 'flush']);
+
+            // Consumed: a second flush does not replay it.
+            calls.length = 0;
+            p.pipeline.flush();
+            expect(calls).toEqual(['flush']);
+        });
+
+        it('drops a queued clip on abort and on the next beginTurn', () => {
+            const p = makePipeline();
+            const fed: number[] = [];
+            vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { fed.push(b[0]); });
+            vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => {});
+            p.pipeline.appendAfterReply(chunk(7));
+            p.pipeline.abort();
+            p.pipeline.flush();
+            p.pipeline.appendAfterReply(chunk(8));
+            p.pipeline.beginTurn('announce');
+            p.pipeline.flush();
+            expect(fed).toEqual([]);
+        });
+
+        it('rides the in-band path too: the clip ends up inside the one reply PCM', async () => {
+            const p = makePipeline();
+            p.pipeline.beginTurn('inband');
+            const lead = Buffer.alloc(24_000 * 2, 0x10); // 0.5 s of non-silent PCM
+            const clip = Buffer.alloc(24_000 * 2, 0x20);
+            p.pipeline.feed(lead);
+            p.pipeline.appendAfterReply(clip);
+            p.pipeline.flush();
+            await tick();
+            expect(p.replies).toHaveLength(1);
+            const pcm: Buffer = p.replies[0].pcm;
+            expect(pcm.length).toBeGreaterThan(clip.length);
+            expect(pcm[0]).toBe(0x10);
+            expect(pcm[pcm.length - 1]).toBe(0x20);
+        });
+    });
 });

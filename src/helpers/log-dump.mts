@@ -63,7 +63,7 @@ export function dumpFilename(at: number, timeZone?: string): string {
 const HEADER_SETTINGS = [
     'voice_provider', 'language', 'voice',
     'local_stt_provider', 'local_llm_provider', 'local_tts_provider',
-    'weather_enabled', 'web_search_provider', 'timers_enabled', 'bring_enabled', 'music_assistant_enabled', 'jev_enabled',
+    'weather_enabled', 'web_search_provider', 'timers_enabled', 'sound_examples_enabled', 'bring_enabled', 'music_assistant_enabled', 'jev_enabled',
     'zone_fallback_enabled', 'allow_unlock_via_voice',
     'remote_log_enabled', 'debug_audio_enabled',
 ];

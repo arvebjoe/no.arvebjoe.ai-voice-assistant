@@ -70,6 +70,10 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
     // PCM because a segment is exactly what becomes an announcement.
     private sawSegment = false;
     private inbandPcm: Buffer[] = [];
+    // Clips (sound examples) to play after the model's reply — fed into the
+    // segmenter at flush time, so they follow the spoken lead-in on every
+    // route (announce, in-band, Flow URL) with no extra protocol.
+    private afterReply: Buffer[] = [];
     private queue: FileInfo[] = [];
     private playing = false;
     private chain: Promise<void> = Promise.resolve();
@@ -100,6 +104,16 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
         this.mode = mode;
         this.sawSegment = false;
         this.inbandPcm = [];
+        this.afterReply = [];
+    }
+
+    /**
+     * Queue 24 kHz PCM16 mono to play right after this turn's reply. Dropped by
+     * beginTurn() and abort(), so a clip queued for a cancelled turn never
+     * surfaces in the next one.
+     */
+    appendAfterReply(pcm: Buffer): void {
+        if (pcm.length > 0) this.afterReply.push(pcm);
     }
 
     /** Reply PCM from the provider (audio.delta). */
@@ -109,6 +123,9 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
 
     /** The model's response is complete — flush the segmenter's tail. */
     flush(): void {
+        const after = this.afterReply;
+        this.afterReply = [];
+        for (const pcm of after) this.segmenter.feed(pcm);
         this.segmenter.flush();
     }
 
@@ -190,6 +207,7 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
         this.queue = [];
         this.sawSegment = false;
         this.inbandPcm = [];
+        this.afterReply = [];
         this.mode = 'announce';
         this.generation++;
         this.chain = Promise.resolve();

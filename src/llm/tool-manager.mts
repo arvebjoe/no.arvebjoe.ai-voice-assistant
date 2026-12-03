@@ -13,6 +13,7 @@ import { getPlayAcknowledgement } from "./instructions/music-instructions.mjs";
 import { getSearchAcknowledgement } from "./instructions/search-instructions.mjs";
 import { TypeSafeClient } from "./jev/typesafe-client.mjs";
 import { selectDevices, formatRanked, JevCandidate } from "./jev/jev-device-selector.mjs";
+import { SOUND_EXAMPLE_KEYS, normalizeSoundExampleKey, soundExampleCategory } from "../helpers/sound-examples.mjs";
 import { JEV_ACTIONS, JEV_VALUE_ACTIONS, planJevWrite, capabilityValues, jevCandidates } from "./jev/jev-actions.mjs";
 
 type ToolHandler = (args: any) => Promise<any> | any;
@@ -132,6 +133,13 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
     ];
     private static readonly TIMER_TOOL_NAMES = ['set_timer', 'cancel_timer', 'get_timer'];
     private static readonly WEB_SEARCH_TOOL_NAMES = ['web_search'];
+    // "What does a cow sound like?" — real animal / instrument recordings,
+    // gated by `sound_examples_enabled` (default on). The device registers the
+    // player (setSoundExamplePlayer): it fetches the clip and splices it onto
+    // the end of this turn's reply, after the model's spoken lead-in.
+    private soundExamplesActive = false;
+    private soundExamplePlayer?: (key: string) => Promise<{ durationMs: number }>;
+    private static readonly SOUND_EXAMPLE_TOOL_NAMES = ['play_sound_example'];
     // Jev (TypeSafe) mode swaps the fine-grained device tools below for the
     // single smart_home tool: the LLM says WHAT to do and describes WHICH
     // devices, Jev picks the devices, code does the write.
@@ -150,6 +158,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         websearch: ToolManager.WEB_SEARCH_TOOL_NAMES,
         shopping: ToolManager.SHOPPING_TOOL_NAMES,
         music: ToolManager.MUSIC_TOOL_NAMES,
+        sounds: ToolManager.SOUND_EXAMPLE_TOOL_NAMES,
     };
 
     /** Read a boolean-ish global setting ('true'/'false' strings included). */
@@ -620,11 +629,43 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.refreshTimerTools();
         this.refreshShoppingListTools();
         this.refreshMusicTools();
+        this.refreshSoundExampleTools();
     }
 
     /** Whether the weather tools are currently registered. */
     isWeatherActive(): boolean {
         return this.weatherActive;
+    }
+
+    /** Whether the play_sound_example tool is currently registered. */
+    areSoundExamplesActive(): boolean {
+        return this.soundExamplesActive;
+    }
+
+    /**
+     * Reconcile play_sound_example with the `sound_examples_enabled` setting
+     * (default on). Same contract as the other refreshes: returns the new
+     * active state so the device can restart the provider when it flips.
+     */
+    refreshSoundExampleTools(): boolean {
+        const active = ToolManager.boolSetting('sound_examples_enabled', true) && SOUND_EXAMPLE_KEYS.length > 0;
+        if (active === this.soundExamplesActive) return active;
+        if (active) {
+            this.registerSoundExampleTools();
+        } else {
+            for (const name of ToolManager.SOUND_EXAMPLE_TOOL_NAMES) this.unregisterTool(name);
+        }
+        this.soundExamplesActive = active;
+        this.logger.info(`Sound example tools ${active ? 'registered' : 'removed'}`);
+        return active;
+    }
+
+    /**
+     * Register the device's clip player: loads the clip and queues it to play
+     * right after the reply the model is about to speak.
+     */
+    setSoundExamplePlayer(play: (key: string) => Promise<{ durationMs: number }>): void {
+        this.soundExamplePlayer = play;
     }
 
     /** Whether the web_search tool is currently registered. */
@@ -706,6 +747,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.registerTimerTools();
         this.registerShoppingListTools();
         this.registerMusicTools();
+        this.registerSoundExampleTools();
     }
 
     /** Whether the Jev-backed smart_home tool replaces the device tools. */
@@ -2012,6 +2054,49 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
             }
         }
         return { ok: true, action, changed, already_set: already, failed };
+    }
+
+    private registerSoundExampleTools(): void {
+        this.registerTool({
+            type: "function",
+            name: "play_sound_example",
+            description: "Play a real recording of an animal or a musical instrument on the speaker, for questions like "
+                + "\"what sound does a cow make?\" or \"what does a cello sound like?\" (in any language). "
+                + "The recording plays automatically right AFTER your spoken reply, so answer with only a short lead-in "
+                + "in the user's language (e.g. \"This is a cow:\") and never imitate the sound yourself. "
+                + "Pick the closest match (calf -> cow, kitten -> cat, puppy -> dog, lamb -> sheep, hen -> chicken, "
+                + "fiddle -> violin, grand piano -> piano, sax -> saxophone); if nothing fits, say you have no recording of it.",
+            parameters: {
+                type: "object",
+                properties: {
+                    sound: { type: "string", enum: [...SOUND_EXAMPLE_KEYS] },
+                },
+                required: ["sound"],
+                additionalProperties: false,
+            },
+            handler: async ({ sound }: { sound: string }) => {
+                const key = normalizeSoundExampleKey(sound);
+                if (!key) {
+                    return { ok: false, error: { code: "UNKNOWN_SOUND", message: `No recording for '${sound}'.` } };
+                }
+                if (!this.soundExamplePlayer) {
+                    return { ok: false, error: { code: "NOT_SUPPORTED", message: "This device cannot play sound examples." } };
+                }
+                try {
+                    const { durationMs } = await this.soundExamplePlayer(key);
+                    return {
+                        ok: true,
+                        sound: key,
+                        category: soundExampleCategory(key),
+                        seconds: Math.round(durationMs / 100) / 10,
+                        note: "Queued: it plays right after your reply. Keep the reply to a short lead-in.",
+                    };
+                } catch (error: any) {
+                    this.logger.error(`Sound example ${key} failed:`, error);
+                    return { ok: false, error: { code: "UNAVAILABLE", message: "The recording could not be loaded right now." } };
+                }
+            },
+        });
     }
 
     private registerWeatherTools(): void {

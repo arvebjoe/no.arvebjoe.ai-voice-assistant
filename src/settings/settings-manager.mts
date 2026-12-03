@@ -161,7 +161,7 @@ export class SettingsManager {
       // Web search tool (backend choice + the Brave key; 'openai' reuses openai_api_key)
       'web_search_provider', 'brave_api_key', 'web_search_max_attempts',
       // Feature gates (default on) — disabled features cost no LLM context
-      'weather_enabled', 'timers_enabled',
+      'weather_enabled', 'timers_enabled', 'sound_examples_enabled',
       // Security gate (default OFF): the assistant refuses locked=false unless enabled
       'allow_unlock_via_voice',
       // Zone fallback (default ON): nothing of the asked-for type in the device's

@@ -9,6 +9,24 @@
       user config there), just the explanation instead of only the error voice. Surfaced by the
       2026-08-31 live test, which started on that path by accident.
 
+## Animal & instrument sounds — needs a listen and a live test
+
+`play_sound_example` (*"what sound does a cow make?"*, *"hoe klinkt een cello?"*) shipped with
+110 clips picked from Wikimedia Commons by title and metadata **without anyone listening to
+them** — they were cut automatically to the loudest ~5 s. Sources and licenses:
+[`.sounds/examples/CREDITS.md`](./.sounds/examples/CREDITS.md).
+
+- [ ] **Listen to every clip** in `.sounds/examples/` and replace any that are wrong, noisy, cut
+      badly or have speech in them. The likeliest suspects: pig (0.7 s source), horse and whale
+      (research recordings), chime (Westminster clock chime rather than tubular bells), saxophone
+      and cello (excerpts of longer pieces).
+- [ ] **Live test on a satellite**, announce path AND a follow-up (in-band) turn: the lead-in is
+      spoken first, then the clip, then the turn ends normally. Also once with *Playback on a Flow*,
+      where the clip should arrive inside the reply MP3.
+- [ ] Not on Commons in usable form, so left out for now: castanets, conga, steel pan, kora,
+      ngoni, shekere, woodblock, slide whistle, concertina, claviola, bell tree, clapper,
+      glockenspiel, twelve-string guitar; animals mouse, rabbit, seal, gorilla, camel, fly, chick.
+
 ## Code quality — long-term (not a release gate)
 
 - [ ] **L1 — split oversized classes / reduce `any` at trust boundaries.** The last open item

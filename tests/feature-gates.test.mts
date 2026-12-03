@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ToolManager } from '../src/llm/tool-manager.mjs';
 import { computeFeatureCosts } from '../src/settings/feature-costs.mjs';
 import { MockHomey } from './mocks/mock-homey.mjs';
@@ -128,9 +128,9 @@ describe('computeFeatureCosts', () => {
         weatherHelper: mockWeatherHelper,
     });
 
-    it('returns all six features with plausible, code-derived token counts', async () => {
+    it('returns all seven features with plausible, code-derived token counts', async () => {
         const report = await computeFeatureCosts(services(), 'en', 'English');
-        expect(report.features.map((f) => f.id)).toEqual(['smart', 'weather', 'timers', 'shopping', 'music', 'websearch']);
+        expect(report.features.map((f) => f.id)).toEqual(['smart', 'weather', 'timers', 'shopping', 'music', 'websearch', 'sounds']);
         const byId = Object.fromEntries(report.features.map((f) => [f.id, f]));
 
         // Base: prompt + core tools, both nonzero and the biggest single block.
@@ -167,5 +167,41 @@ describe('computeFeatureCosts', () => {
         const byId = Object.fromEntries(report.features.map((f) => [f.id, f]));
         expect(byId.weather.tools).toBeGreaterThan(100);
         expect(byId.shopping.tools).toBeGreaterThan(100);
+    });
+});
+
+describe('play_sound_example', () => {
+    const run = (tm: ToolManager, args: any) => (tm.getToolHandlers() as any).play_sound_example(args);
+
+    it('is on by default and removed by sound_examples_enabled=false', () => {
+        expect(toolNames(makeToolManager())).toContain('play_sound_example');
+        mockHomey.setMockSetting('sound_examples_enabled', false);
+        settingsManager.refreshGlobals();
+        const tm = makeToolManager();
+        expect(toolNames(tm)).not.toContain('play_sound_example');
+        expect(tm.areSoundExamplesActive()).toBe(false);
+    });
+
+    it('sends the catalogue as an enum', () => {
+        const def = makeToolManager().getToolDefinitions().find((d) => d.name === 'play_sound_example')!;
+        expect(def.parameters.properties.sound.enum).toContain('cow');
+        expect(def.parameters.properties.sound.enum).toContain('xylophone');
+    });
+
+    it('hands the normalized key to the device player and reports the length', async () => {
+        const tm = makeToolManager();
+        const player = vi.fn(async () => ({ durationMs: 3200 }));
+        tm.setSoundExamplePlayer(player);
+        const result = await run(tm, { sound: 'Cows' });
+        expect(player).toHaveBeenCalledWith('cow');
+        expect(result).toMatchObject({ ok: true, sound: 'cow', category: 'animals', seconds: 3.2 });
+    });
+
+    it('fails softly: unknown sound, no player, or a load error', async () => {
+        const tm = makeToolManager();
+        expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } });
+        tm.setSoundExamplePlayer(async () => { throw new Error('offline'); });
+        expect(await run(tm, { sound: 'unicorn' })).toMatchObject({ ok: false, error: { code: 'UNKNOWN_SOUND' } });
+        expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } });
     });
 });
