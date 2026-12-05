@@ -31,6 +31,16 @@ const PROBE_TIMEOUT_MS = 3_000;
 // instructions. Always ask for a window that fits (docs/cost-of-growth.md).
 export const DEFAULT_NUM_CTX = 8192;
 
+/**
+ * Hard cap on tokens generated per chat round (num_predict). Ollama's own
+ * default is unlimited, and a small model stuck in a repetition loop then
+ * writes until CHAT_TIMEOUT_MS — qwen3:4b did exactly that on tool calls
+ * (2026-12-05). 400 tokens is far more than any spoken reply or tool call
+ * needs (~2 minutes of speech), while a runaway round is cut off in under
+ * a minute at local-iGPU speeds.
+ */
+export const MAX_PREDICT_TOKENS = 400;
+
 export class OllamaClient implements ILlmClient {
     private config: LocalLlmConfig;
     private resolvedModel: string | null = null;
@@ -109,7 +119,15 @@ export class OllamaClient implements ILlmClient {
     ): Promise<LlmChatResult> {
         const model = await this.resolveModel();
         const numCtx = this.config.numCtx && this.config.numCtx > 0 ? this.config.numCtx : DEFAULT_NUM_CTX;
-        const body: any = { model, messages: messages.map((m) => this.toWire(m)), stream: true, options: { num_ctx: numCtx } };
+        // think: false — a spoken reply can't afford a reasoning phase first.
+        // Thinking models (qwen3, deepseek-r1, ...) otherwise spend seconds on
+        // hidden tokens before the first word (ThinkTagFilter would only hide
+        // them, not save the time); models without thinking ignore it, and so
+        // do Ollama versions that predate the field. Measured 2026-12-05 on
+        // qwen3:8b: same speed as qwen2.5:7b with clearly better tool calls.
+        const body: any = {
+            model, messages: messages.map((m) => this.toWire(m)), stream: true, think: false, options: { num_ctx: numCtx, num_predict: MAX_PREDICT_TOKENS },
+        };
         if (tools.length) {
             body.tools = tools.map((t) => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.parameters } }));
         }

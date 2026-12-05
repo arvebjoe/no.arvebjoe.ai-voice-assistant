@@ -188,19 +188,52 @@ describe('play_sound_example', () => {
         expect(def.parameters.properties.sound.enum).toContain('xylophone');
     });
 
-    it('hands the normalized key to the device player and reports the length', async () => {
+    it('hands the normalized key to the device player without waiting for the load', async () => {
         const tm = makeToolManager();
-        const player = vi.fn(async () => ({ durationMs: 3200 }));
+        const player = vi.fn();
         tm.setSoundExamplePlayer(player);
         const result = await run(tm, { sound: 'Cows' });
         expect(player).toHaveBeenCalledWith('cow');
-        expect(result).toMatchObject({ ok: true, sound: 'cow', category: 'animals', seconds: 3.2 });
+        expect(result).toMatchObject({ ok: true, sound: 'cow', category: 'animals' });
+    });
+
+    it('settles the turn with the lead-in (execute -> finalReply), but not when it fails', async () => {
+        const tm = makeToolManager();
+        tm.setSoundExamplePlayer(() => {});
+        expect(await tm.execute('play_sound_example', { sound: 'cow', lead_in: ' Zo klinkt een koe: ' }))
+            .toMatchObject({ failed: false, finalReply: 'Zo klinkt een koe:' });
+        const unknown = await tm.execute('play_sound_example', { sound: 'unicorn', lead_in: 'Zo klinkt een eenhoorn:' });
+        expect(unknown.finalReply).toBeUndefined();
+        expect(unknown.output).toMatchObject({ ok: false });
+    });
+
+    it('requires asked + lead_in, so models put both in the call', () => {
+        const def = makeToolManager().getToolDefinitions().find((d) => d.name === 'play_sound_example')!;
+        expect(def.parameters.required).toEqual(['asked', 'sound', 'lead_in']);
+    });
+
+    it('refuses a stand-in (dinosaur -> dolphin) instead of playing it', async () => {
+        const tm = makeToolManager();
+        const player = vi.fn();
+        tm.setSoundExamplePlayer(player);
+        const r = await tm.execute('play_sound_example', { asked: 'dinosaur', sound: 'dolphin', lead_in: 'Een dinosaurus:' });
+        expect(r.output).toMatchObject({ ok: false, error: { code: 'NO_RECORDING' } });
+        expect(r.finalReply).toBeUndefined(); // the model gets a round to say so
+        expect(player).not.toHaveBeenCalled();
+        const ok = await tm.execute('play_sound_example', { asked: 'calf', sound: 'cow', lead_in: 'Zo klinkt een kalf:' });
+        expect(ok.finalReply).toBe('Zo klinkt een kalf:');
+    });
+
+    it('localTimeContext formats the Homey time to the minute', () => {
+        const s = makeToolManager().localTimeContext(new Date('2026-12-05T09:07:00Z'));
+        expect(s).toMatch(/2026/);
+        expect(s).not.toMatch(/:\d\d:\d\d/); // no seconds
     });
 
     it('fails softly: unknown sound, no player, or a load error', async () => {
         const tm = makeToolManager();
         expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } });
-        tm.setSoundExamplePlayer(async () => { throw new Error('offline'); });
+        tm.setSoundExamplePlayer(() => { throw new Error('no audio output'); });
         expect(await run(tm, { sound: 'unicorn' })).toMatchObject({ ok: false, error: { code: 'UNKNOWN_SOUND' } });
         expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } });
     });

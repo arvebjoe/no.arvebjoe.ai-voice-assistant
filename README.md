@@ -497,8 +497,11 @@ loaded at all: no tools, no prompt text, no cost.
   (needs a [TypeSafe AI](https://typesafe.ai) API key).
 * **Weather** — current weather, forecast, rain and outside-light questions (on by default).
 * **Animal & instrument sounds** — real recordings played after *"what sound does a … make?"* /
-  *"what does a … sound like?"* (on by default). The clips are fetched from this repository the
-  first time they are asked for.
+  *"what does a … sound like?"* (on by default). At app start the clips are copied from this
+  repository onto the Homey (about 25 MB, with a ready-made MP3 of each for Flow speakers), and
+  only clips that changed are fetched again on later starts. The assistant answers in one go: it
+  says a short line and the recording follows. It does not play a different animal or
+  instrument in place of one it has no recording of.
 * **Timers & alarms** — countdown timers/alarms on devices whose firmware supports them
   (on by default).
 * **Shopping list** *(opt-in)* — enter your Bring! account e-mail and password to let the

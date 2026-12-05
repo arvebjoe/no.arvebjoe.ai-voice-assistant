@@ -5,6 +5,7 @@ import { pcmToFlacBuffer, pcmToMp3Buffer } from '../helpers/audio-encoders.mjs';
 import { scheduleAudioFileDeletion } from '../helpers/file-helper.mjs';
 import { resamplePcm16Mono } from '../helpers/wav.mjs';
 import { AudioData, FileInfo } from '../helpers/interfaces.mjs';
+import { clipMp3 } from '../helpers/mp3-clip-cache.mjs';
 
 /** Sample rate the providers deliver reply PCM at, and the satellites play. */
 const REPLY_SAMPLE_RATE = 24_000;
@@ -35,7 +36,7 @@ type PipelineEvents = {
      * The in-band path needs no such flag: an empty pcm buffer says the same
      * thing and that branch already handles it.
      */
-    'reply-done': (d: { mode: 'announce'; silent: boolean } | { mode: 'inband'; pcm: Buffer }) => void;
+    'reply-done': (d: { mode: 'announce'; silent: boolean } | { mode: 'inband'; pcm: Buffer; tail: Buffer[] }) => void;
 };
 
 /**
@@ -58,6 +59,9 @@ type PipelineEvents = {
  * does the protocol sequencing.
  */
 export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter<PipelineEvents>) {
+    /** Longest flush() waits for a clip queued with appendAfterReply. */
+    static AFTER_REPLY_WAIT_MS = 5_000;
+
     // The device tests reach in to drive this directly; keep the name stable.
     readonly segmenter = new PcmSegmenter();
 
@@ -72,8 +76,12 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
     private inbandPcm: Buffer[] = [];
     // Clips (sound examples) to play after the model's reply — fed into the
     // segmenter at flush time, so they follow the spoken lead-in on every
-    // route (announce, in-band, Flow URL) with no extra protocol.
-    private afterReply: Buffer[] = [];
+    // route (announce, in-band, Flow URL) with no extra protocol. Held as
+    // promises: the clip loads while the model is still writing its reply.
+    private afterReply: Promise<Buffer | null>[] = [];
+    // In-band only: the after-reply clips, kept apart from the reply PCM so
+    // buildReplyFile can append a cached MP3 of each instead of re-encoding it.
+    private inbandTail: Buffer[] = [];
     private queue: FileInfo[] = [];
     private playing = false;
     private chain: Promise<void> = Promise.resolve();
@@ -105,15 +113,25 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
         this.sawSegment = false;
         this.inbandPcm = [];
         this.afterReply = [];
+        this.inbandTail = [];
     }
 
     /**
      * Queue 24 kHz PCM16 mono to play right after this turn's reply. Dropped by
      * beginTurn() and abort(), so a clip queued for a cancelled turn never
      * surfaces in the next one.
+     *
+     * Takes the PCM or a promise of it, so the caller can start a slow load
+     * (a WAN fetch) and return at once: flush() waits for it, at most
+     * AFTER_REPLY_WAIT_MS. A clip that fails or is late is dropped — the
+     * reply itself must never be held up or lost because of it.
      */
-    appendAfterReply(pcm: Buffer): void {
-        if (pcm.length > 0) this.afterReply.push(pcm);
+    appendAfterReply(pcm: Buffer | Promise<Buffer>): void {
+        const settled = Promise.resolve(pcm).catch((err) => {
+            this.logger.error('Clip queued after the reply failed to load', err);
+            return null;
+        });
+        this.afterReply.push(settled);
     }
 
     /** Reply PCM from the provider (audio.delta). */
@@ -125,8 +143,32 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
     flush(): void {
         const after = this.afterReply;
         this.afterReply = [];
-        for (const pcm of after) this.segmenter.feed(pcm);
-        this.segmenter.flush();
+        if (after.length === 0) {
+            this.segmenter.flush();
+            return;
+        }
+        const gen = this.generation;
+        const deadline = new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), AudioOutputPipeline.AFTER_REPLY_WAIT_MS);
+            t.unref?.();
+        });
+        Promise.all(after.map((p) => Promise.race([p, deadline])))
+            .then((clips) => {
+                // Aborted while we waited: abort() already reset the segmenter.
+                if (gen !== this.generation) return;
+                for (const pcm of clips) {
+                    if (!pcm || pcm.length === 0) continue;
+                    // In-band the clip rides as a separate tail (see buildReplyFile);
+                    // announce segments need it in the stream itself.
+                    if (this.mode === 'inband') this.inbandTail.push(pcm);
+                    else this.segmenter.feed(pcm);
+                }
+                this.segmenter.flush();
+            })
+            .catch((err) => {
+                this.logger.error('Failed to append clips after the reply', err);
+                if (gen === this.generation) this.segmenter.flush();
+            });
     }
 
     /**
@@ -137,6 +179,7 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
     cancelInband(): void {
         this.mode = 'announce';
         this.inbandPcm = [];
+        this.inbandTail = [];
     }
 
     /**
@@ -179,18 +222,29 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
      */
     async buildReplyFile(
         pcm: Buffer,
-        opts: { sampleRate?: number; extraGraceMs?: number; format?: ReplyFormat } = {},
+        opts: { sampleRate?: number; extraGraceMs?: number; format?: ReplyFormat; tail?: Buffer[] } = {},
     ): Promise<{ url: string; playbackMs: number }> {
-        const { sampleRate = REPLY_SAMPLE_RATE, extraGraceMs = 0, format = 'flac' } = opts;
+        const { sampleRate = REPLY_SAMPLE_RATE, extraGraceMs = 0, format = 'flac', tail = [] } = opts;
         // PCM16 mono 24 kHz = 48 bytes/ms. Measured before any resample, so the
         // duration is the same number either way.
-        const playbackMs = Math.round(pcm.length / 48);
-        const samples = sampleRate === REPLY_SAMPLE_RATE
-            ? pcm
-            : resamplePcm16Mono(pcm, REPLY_SAMPLE_RATE, sampleRate);
-        const data = format === 'mp3'
-            ? await pcmToMp3Buffer(samples, { sampleRate, channels: 1, bitsPerSample: 16 })
-            : await pcmToFlacBuffer(samples, { sampleRate, channels: 1, bitsPerSample: 16 });
+        const playbackMs = Math.round((pcm.length + tail.reduce((n, b) => n + b.length, 0)) / 48);
+        let data: Buffer;
+        if (format === 'mp3') {
+            // MP3 frames concatenate: encode only the reply, append each clip's
+            // cached encoding (same rate/bitrate, no headers — mp3-clip-cache).
+            const parts: Buffer[] = [];
+            if (pcm.length > 0) {
+                const samples = sampleRate === REPLY_SAMPLE_RATE ? pcm : resamplePcm16Mono(pcm, REPLY_SAMPLE_RATE, sampleRate);
+                parts.push(await pcmToMp3Buffer(samples, { sampleRate, channels: 1, bitsPerSample: 16 }));
+            }
+            for (const clip of tail) parts.push(await clipMp3(clip, REPLY_SAMPLE_RATE, sampleRate));
+            data = Buffer.concat(parts);
+        } else {
+            // FLAC streams do not concatenate — splice the PCM and encode once.
+            const all = tail.length ? Buffer.concat([pcm, ...tail]) : pcm;
+            const samples = sampleRate === REPLY_SAMPLE_RATE ? all : resamplePcm16Mono(all, REPLY_SAMPLE_RATE, sampleRate);
+            data = await pcmToFlacBuffer(samples, { sampleRate, channels: 1, bitsPerSample: 16 });
+        }
         const fileInfo = await this.webServer.buildStream({ data, extension: format, prefix: 'tx' });
         scheduleAudioFileDeletion(this.homey, fileInfo, playbackMs + extraGraceMs);
         return { url: fileInfo.url, playbackMs };
@@ -208,6 +262,7 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
         this.sawSegment = false;
         this.inbandPcm = [];
         this.afterReply = [];
+        this.inbandTail = [];
         this.mode = 'announce';
         this.generation++;
         this.chain = Promise.resolve();
@@ -264,8 +319,10 @@ export class AudioOutputPipeline extends (EventEmitter as new () => TypedEmitter
             // Consumed: a later stray 'done' must not deliver a duplicate reply.
             this.mode = 'announce';
             const pcm = this.inbandPcm.length > 0 ? Buffer.concat(this.inbandPcm) : Buffer.alloc(0);
+            const tail = this.inbandTail;
             this.inbandPcm = [];
-            this.emit('reply-done', { mode: 'inband', pcm });
+            this.inbandTail = [];
+            this.emit('reply-done', { mode: 'inband', pcm, tail });
         } else {
             this.emit('reply-done', { mode: 'announce', silent: !this.sawSegment });
         }

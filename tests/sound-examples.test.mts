@@ -4,7 +4,7 @@ import { join } from 'path';
 import { pcmToFlacBuffer } from '../src/helpers/audio-encoders.mjs';
 import {
     SOUND_EXAMPLES, SOUND_EXAMPLE_KEYS, SOUND_EXAMPLE_SAMPLE_RATE,
-    normalizeSoundExampleKey, soundExampleUrl, soundExampleCategory,
+    normalizeSoundExampleKey, soundExampleUrl, soundExampleCategory, soundExampleMatchesRequest,
     loadSoundExample, __resetSoundExampleCache,
 } from '../src/helpers/sound-examples.mjs';
 
@@ -53,6 +53,31 @@ describe('sound example catalogue', () => {
         expect(normalizeSoundExampleKey('hi-hat')).toBe('hi_hat');
         expect(normalizeSoundExampleKey('jingle bell')).toBe('jingle_bells');
         expect(normalizeSoundExampleKey('unicorn')).toBeUndefined();
+    });
+
+    it('maps generic and young names onto the catalogue', () => {
+        expect(normalizeSoundExampleKey('guitar')).toBe('acoustic_guitar');
+        expect(normalizeSoundExampleKey('Guitars')).toBe('acoustic_guitar');
+        expect(normalizeSoundExampleKey('puppy')).toBe('dog');
+        expect(normalizeSoundExampleKey('grand piano')).toBe('piano');
+    });
+});
+
+describe('soundExampleMatchesRequest', () => {
+    it.each([
+        ['cow', 'calf'], ['pig', 'piglet'], ['bell', 'church bell'], ['electric_guitar', 'electric guitar'],
+        ['acoustic_guitar', 'guitar'], ['tenor_saxophone', 'tenor sax'], ['violin', 'fiddle'], ['cat', 'kittens'],
+    ])('accepts %s for "%s"', (key, asked) => {
+        expect(soundExampleMatchesRequest(key, asked)).toBe(true);
+    });
+
+    it.each([['dolphin', 'dinosaur'], ['tiger', 'dinosaur'], ['horse', 'unicorn'], ['frog', 'unicorn']])(
+        'refuses %s as a stand-in for "%s"', (key, asked) => {
+            expect(soundExampleMatchesRequest(key, asked)).toBe(false);
+        });
+
+    it('does not check when asked is missing', () => {
+        expect(soundExampleMatchesRequest('cow', undefined)).toBe(true);
     });
 });
 

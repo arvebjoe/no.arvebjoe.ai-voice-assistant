@@ -13,7 +13,7 @@ import { getPlayAcknowledgement } from "./instructions/music-instructions.mjs";
 import { getSearchAcknowledgement } from "./instructions/search-instructions.mjs";
 import { TypeSafeClient } from "./jev/typesafe-client.mjs";
 import { selectDevices, formatRanked, JevCandidate } from "./jev/jev-device-selector.mjs";
-import { SOUND_EXAMPLE_KEYS, normalizeSoundExampleKey, soundExampleCategory } from "../helpers/sound-examples.mjs";
+import { SOUND_EXAMPLE_KEYS, normalizeSoundExampleKey, soundExampleCategory, soundExampleMatchesRequest } from "../helpers/sound-examples.mjs";
 import { JEV_ACTIONS, JEV_VALUE_ACTIONS, planJevWrite, capabilityValues, jevCandidates } from "./jev/jev-actions.mjs";
 
 type ToolHandler = (args: any) => Promise<any> | any;
@@ -29,6 +29,13 @@ interface ToolDefinition {
         additionalProperties: boolean;
     };
     handler: ToolHandler;
+    /**
+     * Optional: the tool's result already settles the turn. Returns the text to
+     * say (may be '') and the pipeline ends the turn without another LLM round.
+     * Only the local pipeline honours this — the realtime providers keep
+     * their own loop, where the model speaks after the tool result as usual.
+     */
+    finalReply?: (args: any, output: any) => string | undefined;
 }
 
 type ToolManagerEvents = { /* reserved */ };
@@ -138,7 +145,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
     // player (setSoundExamplePlayer): it fetches the clip and splices it onto
     // the end of this turn's reply, after the model's spoken lead-in.
     private soundExamplesActive = false;
-    private soundExamplePlayer?: (key: string) => Promise<{ durationMs: number }>;
+    private soundExamplePlayer?: (key: string) => void;
     private static readonly SOUND_EXAMPLE_TOOL_NAMES = ['play_sound_example'];
     // Jev (TypeSafe) mode swaps the fine-grained device tools below for the
     // single smart_home tool: the LLM says WHAT to do and describes WHICH
@@ -264,7 +271,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
      * tool keeps failed=false (historical behavior: the model just relays the
      * error text).
      */
-    async execute(name: string, args: any): Promise<{ output: any; failed: boolean }> {
+    async execute(name: string, args: any): Promise<{ output: any; failed: boolean; finalReply?: string }> {
         const tool = this.tools.get(name);
         if (!tool) {
             return { output: { error: `Unknown tool: ${name}` }, failed: false };
@@ -299,7 +306,11 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
             }
         }
         try {
-            return { output: await tool.handler(args ?? {}), failed: false };
+            const output = await tool.handler(args ?? {});
+            const finalReply = tool.finalReply && output?.ok !== false
+                ? tool.finalReply(args ?? {}, output)
+                : undefined;
+            return finalReply === undefined ? { output, failed: false } : { output, failed: false, finalReply };
         } catch (err: any) {
             return { output: { error: String(err?.message ?? err) }, failed: true };
         }
@@ -637,6 +648,28 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         return this.weatherActive;
     }
 
+    /**
+     * The Homey's local date and time to the minute, in the user's language
+     * (same timezone/locale as get_local_time). The local pipeline puts this in
+     * front of every user message: a local model then knows the time without a
+     * tool round — and cannot make one up, which qwen3:30b-a3b-instruct did
+     * ("Het is nu 14:32" at 09:02) even when told to call get_local_time. It
+     * rides on the USER message, never the system prompt, so the cached prompt
+     * prefix stays valid. Undefined if the zone/locale cannot be formatted.
+     */
+    localTimeContext(now: Date = new Date()): string | undefined {
+        const timezone = this.geoHelper.timezone || "Europe/Oslo";
+        const locale = settingsManager.getCurrentLocale();
+        try {
+            return new Intl.DateTimeFormat(locale, {
+                timeZone: timezone, weekday: "long", day: "numeric", month: "long", year: "numeric",
+                hour: "2-digit", minute: "2-digit",
+            }).format(now);
+        } catch {
+            return undefined;
+        }
+    }
+
     /** Whether the play_sound_example tool is currently registered. */
     areSoundExamplesActive(): boolean {
         return this.soundExamplesActive;
@@ -661,10 +694,11 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
     }
 
     /**
-     * Register the device's clip player: loads the clip and queues it to play
-     * right after the reply the model is about to speak.
+     * Register the device's clip player: queues the clip to play right after
+     * the reply the model is about to speak. It returns at once — the clip
+     * loads in the background while the model writes its lead-in.
      */
-    setSoundExamplePlayer(play: (key: string) => Promise<{ durationMs: number }>): void {
+    setSoundExamplePlayer(play: (key: string) => void): void {
         this.soundExamplePlayer = play;
     }
 
@@ -898,7 +932,11 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.registerTool({
             type: "function",
             name: "get_local_time",
-            description: "Get the current local time using the system's timezone and the user's preferred language locale. No parameters needed - automatically uses current location and language settings.",
+            // "ALWAYS call" because you do not know the time: qwen3:30b-a3b-instruct
+            // answered "Het is nu 14:32" at 09:02 without calling this (2026-12-05).
+            description: "ALWAYS call this for any question about the current time, date or day of the week: you do not know "
+                + "the time yourself, so never state one without calling this tool. Uses the Homey's timezone and the "
+                + "user's language. No parameters needed.",
             parameters: {
                 type: "object",
                 properties: {},
@@ -2060,40 +2098,62 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.registerTool({
             type: "function",
             name: "play_sound_example",
-            description: "Play a real recording of an animal or a musical instrument on the speaker, for questions like "
-                + "\"what sound does a cow make?\" or \"what does a cello sound like?\" (in any language). "
-                + "The recording plays automatically right AFTER your spoken reply, so answer with only a short lead-in "
-                + "in the user's language (e.g. \"This is a cow:\") and never imitate the sound yourself. "
-                + "Pick the closest match (calf -> cow, kitten -> cat, puppy -> dog, lamb -> sheep, hen -> chicken, "
-                + "fiddle -> violin, grand piano -> piano, sax -> saxophone); if nothing fits, say you have no recording of it.",
+            // The rule comes first on purpose: small local models (qwen3:8b,
+            // measured 2026-12-05) often answered "Dit is een gitaar:" WITHOUT
+            // calling this tool, which plays nothing. No literal example lead-in
+            // either: qwen3:30b-a3b-instruct-2507 just said the example sentence
+            // instead of calling (2 of 12 calls); "tool call ONLY, never text"
+            // is what made it call.
+            description: "ALWAYS call this tool when the user asks what an animal or a musical instrument sounds like, "
+                + "in any language (\"what sound does a cow make?\", \"hoe klinkt een gitaar?\", \"wie klingt eine Geige?\"). "
+                + "Only this tool makes a sound: a reply without calling it plays NOTHING, even if you announce the sound. "
+                + "Answer such a question with this tool call ONLY, never with text: the app speaks lead_in for you "
+                + "(a short line in the user's language naming the animal or instrument) and then plays the real "
+                + "recording. Never imitate or describe the sound yourself. "
+                + "Map names of the SAME animal or instrument to its key (guitar -> acoustic_guitar, calf -> cow, "
+                + "kitten -> cat, puppy -> dog, lamb -> sheep, hen -> chicken, fiddle -> violin, grand piano -> piano, "
+                + "sax -> saxophone), but never play a different one in its place (no tiger for a dinosaur): when "
+                + "there is no recording of what was asked, do not call the tool and say so.",
             parameters: {
                 type: "object",
                 properties: {
+                    asked: { type: "string", description: "What the user asked to hear, in English, as they named it (e.g. \"calf\", \"dinosaur\")." },
                     sound: { type: "string", enum: [...SOUND_EXAMPLE_KEYS] },
+                    lead_in: { type: "string", description: "Short lead-in spoken before the recording, in the user's language." },
                 },
-                required: ["sound"],
+                required: ["asked", "sound", "lead_in"],
                 additionalProperties: false,
             },
-            handler: async ({ sound }: { sound: string }) => {
+            // The lead-in comes with the call, so the local pipeline can speak it
+            // and end the turn right away — a second LLM round only to say
+            // "Zo klinkt een viool:" cost 2-4 s on a local model (2026-12-05).
+            finalReply: (args: { lead_in?: string }) => String(args?.lead_in ?? '').trim(),
+            handler: async ({ sound, asked }: { sound: string; asked?: string }) => {
                 const key = normalizeSoundExampleKey(sound);
                 if (!key) {
                     return { ok: false, error: { code: "UNKNOWN_SOUND", message: `No recording for '${sound}'.` } };
+                }
+                // A stand-in is refused, not played: tell the user there is no recording.
+                if (!soundExampleMatchesRequest(key, asked)) {
+                    return {
+                        ok: false,
+                        error: { code: "NO_RECORDING", message: `There is no recording of '${asked}'; '${key}' is something else. Tell the user you have no recording of it.` },
+                    };
                 }
                 if (!this.soundExamplePlayer) {
                     return { ok: false, error: { code: "NOT_SUPPORTED", message: "This device cannot play sound examples." } };
                 }
                 try {
-                    const { durationMs } = await this.soundExamplePlayer(key);
+                    this.soundExamplePlayer(key);
                     return {
                         ok: true,
                         sound: key,
                         category: soundExampleCategory(key),
-                        seconds: Math.round(durationMs / 100) / 10,
-                        note: "Queued: it plays right after your reply. Keep the reply to a short lead-in.",
+                        note: "Queued: it plays right after your reply. If you already said the lead-in, say nothing more.",
                     };
                 } catch (error: any) {
                     this.logger.error(`Sound example ${key} failed:`, error);
-                    return { ok: false, error: { code: "UNAVAILABLE", message: "The recording could not be loaded right now." } };
+                    return { ok: false, error: { code: "UNAVAILABLE", message: "The recording could not be played right now." } };
                 }
             },
         });

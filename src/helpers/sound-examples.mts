@@ -1,6 +1,7 @@
 import { flacToPcmBuffer } from './audio-encoders.mjs';
 import { resamplePcm16Mono } from './wav.mjs';
 import { createLogger } from './logger.mjs';
+import { seedClipMp3, CLIP_MP3_RATE } from './mp3-clip-cache.mjs';
 
 const log = createLogger('SOUND_EXAMPLES', true);
 
@@ -20,7 +21,19 @@ const log = createLogger('SOUND_EXAMPLES', true);
  * Flow).
  */
 
-const EXAMPLES_BASE = 'https://github.com/arvebjoe/no.arvebjoe.ai-voice-assistant/raw/refs/heads/main/.sounds/examples';
+/**
+ * Where the clips live on GitHub. The raw URLs (on-demand fallback) and the
+ * contents API (the start-up sync in sound-example-store.mts) are both derived
+ * from this.
+ */
+export const SOUND_EXAMPLES_SOURCE = {
+    owner: 'arvebjoe',
+    repo: 'no.arvebjoe.ai-voice-assistant',
+    ref: 'main',
+    path: '.sounds/examples',
+} as const;
+
+const EXAMPLES_BASE = `https://github.com/${SOUND_EXAMPLES_SOURCE.owner}/${SOUND_EXAMPLES_SOURCE.repo}/raw/refs/heads/${SOUND_EXAMPLES_SOURCE.ref}/${SOUND_EXAMPLES_SOURCE.path}`;
 
 /** Sample rate of the reply pipeline (and of the stored clips). */
 export const SOUND_EXAMPLE_SAMPLE_RATE = 24_000;
@@ -67,15 +80,48 @@ export function soundExampleUrl(key: string): string | undefined {
 }
 
 /**
+ * Generic names a model sends for an entry that has a more specific key
+ * (observed: qwen2.5:3b sent "guitar" for acoustic_guitar), plus the young /
+ * informal names the tool description maps by hand.
+ */
+const ALIASES: Record<string, string> = {
+    guitar: 'acoustic_guitar', sax: 'saxophone', drum: 'drums', drum_kit: 'drums',
+    fiddle: 'violin', grand_piano: 'piano', keyboard: 'piano', bass: 'double_bass',
+    calf: 'cow', kitten: 'cat', puppy: 'dog', lamb: 'sheep', hen: 'chicken', foal: 'horse',
+};
+
+/**
  * Accept what a model might send instead of the exact key: other casing,
- * spaces/hyphens for underscores, a trailing plural "s".
+ * spaces/hyphens for underscores, a trailing plural "s", a common alias.
  */
 export function normalizeSoundExampleKey(raw: string): string | undefined {
     const k = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
     if (CATEGORY_OF.has(k)) return k;
+    if (ALIASES[k] && CATEGORY_OF.has(ALIASES[k])) return ALIASES[k];
+    if (k.endsWith('s') && ALIASES[k.slice(0, -1)]) return ALIASES[k.slice(0, -1)];
     if (k.endsWith('s') && CATEGORY_OF.has(k.slice(0, -1))) return k.slice(0, -1);
     if (CATEGORY_OF.has(`${k}s`)) return `${k}s`;
     return undefined;
+}
+
+/**
+ * Does what the user asked for (`asked`, as the model reports it) plausibly
+ * name the chosen recording? Guards against stand-ins: qwen3:30b-a3b-instruct
+ * played a dolphin for "dinosaur" and a frog for "unicorn" (2026-12-05) however
+ * the tool description was worded. Accepts the same normalisation and aliases
+ * as the key itself, and word overlap either way ("piglet" -> pig, "church
+ * bell" -> bell, "electric guitar" -> electric_guitar). An empty `asked` is
+ * not checked (older callers).
+ */
+export function soundExampleMatchesRequest(key: string, asked: string | undefined): boolean {
+    const raw = String(asked ?? '').trim().toLowerCase();
+    if (!raw) return true;
+    if (normalizeSoundExampleKey(raw) === key) return true;
+    const words = raw.replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+    if (words.some((w) => normalizeSoundExampleKey(w) === key)) return true;
+    const keyWords = key.split('_');
+    // "piglet" contains "pig"; "tenor sax" names tenor_saxophone by its first word.
+    return keyWords.some((k) => k.length >= 3 && words.some((w) => w.startsWith(k) || (w.length >= 4 && k.startsWith(w))));
 }
 
 export interface SoundExampleClip {
@@ -98,9 +144,23 @@ export function __resetSoundExampleCache(): void {
     cache.clear();
 }
 
+/** What loadSoundExample needs from the on-Homey copy (sound-example-store.mts). */
+export interface LocalClipSource {
+    readFlac(key: string): Promise<Buffer | null>;
+    readMp3(key: string): Promise<Buffer | null>;
+}
+
+let defaultStore: LocalClipSource | null = null;
+
+/** Register the on-Homey copy (done once by the app at start-up). */
+export function setSoundExampleStore(store: LocalClipSource | null): void {
+    defaultStore = store;
+}
+
 export function loadSoundExample(
     key: string,
     fetchImpl: typeof fetch = fetch,
+    store: LocalClipSource | null = defaultStore,
 ): Promise<SoundExampleClip> {
     const hit = cache.get(key);
     if (hit) {
@@ -109,7 +169,7 @@ export function loadSoundExample(
         cache.set(key, hit);
         return hit;
     }
-    const pending = fetchAndDecode(key, fetchImpl).catch((err) => {
+    const pending = fetchAndDecode(key, fetchImpl, store).catch((err) => {
         cache.delete(key);
         throw err;
     });
@@ -120,17 +180,25 @@ export function loadSoundExample(
     return pending;
 }
 
-async function fetchAndDecode(key: string, fetchImpl: typeof fetch): Promise<SoundExampleClip> {
+async function fetchAndDecode(key: string, fetchImpl: typeof fetch, store: LocalClipSource | null): Promise<SoundExampleClip> {
     const url = soundExampleUrl(key);
     if (!url) throw new Error(`Unknown sound example: ${key}`);
-    const response = await fetchImpl(url);
-    if (!response.ok) throw new Error(`Could not fetch ${url}: HTTP ${response.status}`);
-    const flac = Buffer.from(await response.arrayBuffer());
+    // The start-up sync keeps a copy on the Homey; GitHub is only the fallback
+    // for a clip that has not been synced (yet).
+    let flac = await store?.readFlac(key) ?? null;
+    if (!flac) {
+        const response = await fetchImpl(url);
+        if (!response.ok) throw new Error(`Could not fetch ${url}: HTTP ${response.status}`);
+        flac = Buffer.from(await response.arrayBuffer());
+    }
     const { pcm, sampleRate, channels } = await flacToPcmBuffer(flac);
     const mono = channels === 1 ? pcm : downmixToMono(pcm, channels);
     const samples = resamplePcm16Mono(mono, sampleRate, SOUND_EXAMPLE_SAMPLE_RATE);
     const durationMs = Math.round((samples.length / 2 / SOUND_EXAMPLE_SAMPLE_RATE) * 1000);
-    log.info(`Loaded sound example ${key} (${durationMs} ms)`);
+    // A synced MP3 seeds the clip-MP3 cache, so a Flow reply never encodes it.
+    const mp3 = await store?.readMp3(key) ?? null;
+    if (mp3) seedClipMp3(samples, CLIP_MP3_RATE, mp3);
+    log.info(`Loaded sound example ${key} (${durationMs} ms${mp3 ? ', MP3 ready' : ''})`);
     return { key, pcm: samples, durationMs };
 }
 

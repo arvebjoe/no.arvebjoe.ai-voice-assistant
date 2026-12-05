@@ -24,7 +24,8 @@ import { Pcm16kTo24k } from '../helpers/Pcm16kTo24k.mjs';
 import { GeoHelper } from '../helpers/geo-helper.mjs';
 import { WeatherHelper } from '../helpers/weather-helper.mjs';
 import { getAppServices } from '../helpers/app-services.mjs';
-import { loadSoundExample } from '../helpers/sound-examples.mjs';
+import { loadSoundExample, SOUND_EXAMPLE_SAMPLE_RATE } from '../helpers/sound-examples.mjs';
+import { clipMp3 } from '../helpers/mp3-clip-cache.mjs';
 
 
 // Reply files handed to a Flow are encoded at 48 kHz rather than our native
@@ -413,11 +414,20 @@ export default abstract class VoiceAssistantDevice extends Homey.Device {
 
     // "What does a cow sound like?" — the tool loads the clip and it plays
     // right after the model's spoken lead-in (spliced onto the reply audio).
-    this.toolManager.setSoundExamplePlayer(async (key) => {
-      const clip = await loadSoundExample(key);
-      this.audioOutput.appendAfterReply(clip.pcm);
-      this.convo.info(`Sound example "${key}" queued after the reply (${clip.durationMs} ms)`, 'TOOL');
-      return { durationMs: clip.durationMs };
+    // The clip is NOT awaited here: it loads (WAN fetch on first use) while
+    // the model writes its lead-in, and the pipeline waits for it at flush.
+    this.toolManager.setSoundExamplePlayer((key) => {
+      const clip = loadSoundExample(key);
+      this.audioOutput.appendAfterReply(clip.then((c) => c.pcm));
+      // A Flow reply is one MP3: encode the clip now, while the model is still
+      // talking, so the reply file only has to encode the lead-in.
+      if (this.replyToFlowUrl) {
+        clip.then((c) => clipMp3(c.pcm, SOUND_EXAMPLE_SAMPLE_RATE, FLOW_URL_SAMPLE_RATE)).catch(() => { /* retried at build */ });
+      }
+      clip.then(
+        (c) => this.convo.info(`Sound example "${key}" ready (${c.durationMs} ms), plays after the reply`, 'TOOL'),
+        () => { /* logged by the pipeline */ },
+      );
     });
 
     // Initialize the voice/LLM provider (via the factory, selected by the
@@ -691,14 +701,20 @@ export default abstract class VoiceAssistantDevice extends Homey.Device {
         // tail: the PE reopens the mic itself at end of playback (no announce of
         // ours is involved), so this is the only way follow-up reopens after the
         // first one get the "speak now" cue.
-        const pcm = keepOpen && d.pcm.length > 0 ? appendChimeToPcm(d.pcm) : d.pcm;
+        // Sound-example clips arrive as a separate tail. A Flow MP3 appends
+        // their cached encodings (buildReplyFile); our own FLAC path splices
+        // them into the PCM here, before the keep-open chime.
+        const clips = d.tail ?? [];
+        const tail = this.replyToFlowUrl ? clips : [];
+        const spoken = this.replyToFlowUrl || clips.length === 0 ? d.pcm : Buffer.concat([d.pcm, ...clips]);
+        const pcm = keepOpen && spoken.length > 0 ? appendChimeToPcm(spoken) : spoken;
 
         // Encode + serve + schedule deletion (TTL extended by playback length) —
         // the pipeline owns the file mechanics. Flow-URL replies are MP3 at
         // 48 kHz with a wider deletion window; see buildReplyFile.
-        const file = pcm.length > 0
+        const file = pcm.length > 0 || tail.length > 0
           ? await this.audioOutput.buildReplyFile(pcm, this.replyToFlowUrl
-            ? { sampleRate: FLOW_URL_SAMPLE_RATE, extraGraceMs: FLOW_URL_GRACE_MS, format: FLOW_URL_FORMAT }
+            ? { sampleRate: FLOW_URL_SAMPLE_RATE, extraGraceMs: FLOW_URL_GRACE_MS, format: FLOW_URL_FORMAT, tail }
             : {})
           : null;
 
