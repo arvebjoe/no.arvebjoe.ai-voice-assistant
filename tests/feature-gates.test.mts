@@ -207,27 +207,21 @@ describe('play_sound_example', () => {
         expect(unknown.output).toMatchObject({ ok: false });
     });
 
-    it('requires asked + lead_in, so models put both in the call', () => {
+    it('requires asked_in_english + lead_in, so models put both in the call', () => {
         const def = makeToolManager().getToolDefinitions().find((d) => d.name === 'play_sound_example')!;
-        expect(def.parameters.required).toEqual(['asked', 'sound', 'lead_in']);
+        expect(def.parameters.required).toEqual(['asked_in_english', 'sound', 'lead_in']);
     });
 
     it('refuses a stand-in (dinosaur -> dolphin) instead of playing it', async () => {
         const tm = makeToolManager();
         const player = vi.fn();
         tm.setSoundExamplePlayer(player);
-        const r = await tm.execute('play_sound_example', { asked: 'dinosaur', sound: 'dolphin', lead_in: 'Een dinosaurus:' });
+        const r = await tm.execute('play_sound_example', { asked_in_english: 'dinosaur', sound: 'dolphin', lead_in: 'Een dinosaurus:' });
         expect(r.output).toMatchObject({ ok: false, error: { code: 'NO_RECORDING' } });
         expect(r.finalReply).toBeUndefined(); // the model gets a round to say so
         expect(player).not.toHaveBeenCalled();
-        const ok = await tm.execute('play_sound_example', { asked: 'calf', sound: 'cow', lead_in: 'Zo klinkt een kalf:' });
+        const ok = await tm.execute('play_sound_example', { asked_in_english: 'calf', sound: 'cow', lead_in: 'Zo klinkt een kalf:' });
         expect(ok.finalReply).toBe('Zo klinkt een kalf:');
-    });
-
-    it('localTimeContext formats the Homey time to the minute', () => {
-        const s = makeToolManager().localTimeContext(new Date('2026-12-05T09:07:00Z'));
-        expect(s).toMatch(/2026/);
-        expect(s).not.toMatch(/:\d\d:\d\d/); // no seconds
     });
 
     it('fails softly: unknown sound, no player, or a load error', async () => {

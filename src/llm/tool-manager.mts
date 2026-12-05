@@ -648,28 +648,6 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         return this.weatherActive;
     }
 
-    /**
-     * The Homey's local date and time to the minute, in the user's language
-     * (same timezone/locale as get_local_time). The local pipeline puts this in
-     * front of every user message: a local model then knows the time without a
-     * tool round — and cannot make one up, which qwen3:30b-a3b-instruct did
-     * ("Het is nu 14:32" at 09:02) even when told to call get_local_time. It
-     * rides on the USER message, never the system prompt, so the cached prompt
-     * prefix stays valid. Undefined if the zone/locale cannot be formatted.
-     */
-    localTimeContext(now: Date = new Date()): string | undefined {
-        const timezone = this.geoHelper.timezone || "Europe/Oslo";
-        const locale = settingsManager.getCurrentLocale();
-        try {
-            return new Intl.DateTimeFormat(locale, {
-                timeZone: timezone, weekday: "long", day: "numeric", month: "long", year: "numeric",
-                hour: "2-digit", minute: "2-digit",
-            }).format(now);
-        } catch {
-            return undefined;
-        }
-    }
-
     /** Whether the play_sound_example tool is currently registered. */
     areSoundExamplesActive(): boolean {
         return this.soundExamplesActive;
@@ -2117,18 +2095,18 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
             parameters: {
                 type: "object",
                 properties: {
-                    asked: { type: "string", description: "What the user asked to hear, in English, as they named it (e.g. \"calf\", \"dinosaur\")." },
+                    asked_in_english: { type: "string", description: "The ENGLISH word for what the user asked to hear, with an obvious mishearing corrected (e.g. \"calf\" for \"kalfje\", \"duck\" for \"eendje\", \"banjo\" for \"bagno\", \"dinosaur\")." },
                     sound: { type: "string", enum: [...SOUND_EXAMPLE_KEYS] },
                     lead_in: { type: "string", description: "Short lead-in spoken before the recording, in the user's language." },
                 },
-                required: ["asked", "sound", "lead_in"],
+                required: ["asked_in_english", "sound", "lead_in"],
                 additionalProperties: false,
             },
             // The lead-in comes with the call, so the local pipeline can speak it
             // and end the turn right away — a second LLM round only to say
             // "Zo klinkt een viool:" cost 2-4 s on a local model (2026-12-05).
             finalReply: (args: { lead_in?: string }) => String(args?.lead_in ?? '').trim(),
-            handler: async ({ sound, asked }: { sound: string; asked?: string }) => {
+            handler: async ({ sound, asked_in_english: asked }: { sound: string; asked_in_english?: string }) => {
                 const key = normalizeSoundExampleKey(sound);
                 if (!key) {
                     return { ok: false, error: { code: "UNKNOWN_SOUND", message: `No recording for '${sound}'.` } };
@@ -2137,7 +2115,12 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
                 if (!soundExampleMatchesRequest(key, asked)) {
                     return {
                         ok: false,
-                        error: { code: "NO_RECORDING", message: `There is no recording of '${asked}'; '${key}' is something else. Tell the user you have no recording of it.` },
+                        error: {
+                            code: "NO_RECORDING",
+                            message: `'${asked}' was not accepted as '${key}'. If '${asked}' is the same animal or instrument in `
+                                + `another language, call play_sound_example again with asked_in_english set to the English name. Otherwise it is `
+                                + `something else: tell the user you have no recording of it.`,
+                        },
                     };
                 }
                 if (!this.soundExamplePlayer) {

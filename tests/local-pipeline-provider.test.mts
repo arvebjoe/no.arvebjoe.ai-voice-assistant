@@ -257,22 +257,6 @@ describe('LocalPipelineProvider', () => {
         expect(ttsSynthesize).toHaveBeenCalledWith('Zo klinkt een viool:', expect.anything());
     });
 
-    it('puts the local time in front of the user message, not in the system prompt', async () => {
-        (toolManager as any).localTimeContext = () => 'zaterdag 5 december 2026 om 10:07';
-        try {
-            const done = once(provider, 'response.done');
-            feedAll(provider, speech(600));
-            feedAll(provider, silence(900));
-            await done;
-            const msgs: any[] = llmChat.mock.calls[0][0];
-            const user = msgs.find((m) => m.role === 'user');
-            expect(user.content).toBe('[Local time: zaterdag 5 december 2026 om 10:07]\nturn on the light');
-            expect(msgs.find((m) => m.role === 'system').content).not.toContain('10:07');
-        } finally {
-            delete (toolManager as any).localTimeContext;
-        }
-    });
-
     it('does not say a finalReply twice when the model already spoke it with the call', async () => {
         llmChat.mockImplementationOnce(async (_m: any[], _t: any[], onDelta?: (d: string) => void) => {
             onDelta?.('Zo klinkt een viool:');

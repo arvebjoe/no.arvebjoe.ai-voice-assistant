@@ -121,7 +121,28 @@ export function soundExampleMatchesRequest(key: string, asked: string | undefine
     if (words.some((w) => normalizeSoundExampleKey(w) === key)) return true;
     const keyWords = key.split('_');
     // "piglet" contains "pig"; "tenor sax" names tenor_saxophone by its first word.
-    return keyWords.some((k) => k.length >= 3 && words.some((w) => w.startsWith(k) || (w.length >= 4 && k.startsWith(w))));
+    if (keyWords.some((k) => k.length >= 3 && words.some((w) => w.startsWith(k) || (w.length >= 4 && k.startsWith(w))))) {
+        return true;
+    }
+    // Spelled nearly the same: the model sometimes reports the user's own word
+    // ("gitaar" for guitar, 2026-12-05) despite being asked for English. Only for
+    // words of 5+ letters, and a dinosaur/dolphin or unicorn/horse is far apart.
+    return keyWords.some((k) => k.length >= 5 && words.some((w) => w.length >= 5 && similarity(w, k) >= 0.6));
+}
+
+/** 1 - (Levenshtein distance / longer length). */
+function similarity(a: string, b: string): number {
+    const prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+        let diag = prev[0];
+        prev[0] = i;
+        for (let j = 1; j <= b.length; j++) {
+            const tmp = prev[j];
+            prev[j] = Math.min(prev[j] + 1, prev[j - 1] + 1, diag + (a[i - 1] === b[j - 1] ? 0 : 1));
+            diag = tmp;
+        }
+    }
+    return 1 - prev[b.length] / Math.max(a.length, b.length);
 }
 
 export interface SoundExampleClip {

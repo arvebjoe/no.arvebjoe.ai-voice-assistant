@@ -67,11 +67,13 @@ describe('soundExampleMatchesRequest', () => {
     it.each([
         ['cow', 'calf'], ['pig', 'piglet'], ['bell', 'church bell'], ['electric_guitar', 'electric guitar'],
         ['acoustic_guitar', 'guitar'], ['tenor_saxophone', 'tenor sax'], ['violin', 'fiddle'], ['cat', 'kittens'],
+        // Near-spellings: the model sometimes reports the user's own (Dutch) word.
+        ['acoustic_guitar', 'gitaar'], ['trumpet', 'trompet'], ['xylophone', 'xylofoon'], ['accordion', 'accordeon'],
     ])('accepts %s for "%s"', (key, asked) => {
         expect(soundExampleMatchesRequest(key, asked)).toBe(true);
     });
 
-    it.each([['dolphin', 'dinosaur'], ['tiger', 'dinosaur'], ['horse', 'unicorn'], ['frog', 'unicorn']])(
+    it.each([['dolphin', 'dinosaur'], ['dolphin', 'dinosaurus'], ['tiger', 'dinosaur'], ['horse', 'unicorn'], ['horse', 'eenhoorn'], ['frog', 'unicorn'], ['elephant', 'elf']])(
         'refuses %s as a stand-in for "%s"', (key, asked) => {
             expect(soundExampleMatchesRequest(key, asked)).toBe(false);
         });

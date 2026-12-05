@@ -815,12 +815,13 @@ export class LocalPipelineProvider extends (EventEmitter as new () => TypedEmitt
             speaker?.feed(delta);
         };
 
-        // The local time rides on the user message (see ToolManager.localTimeContext):
-        // known without a tool round, and the cached system-prompt prefix is untouched.
-        const now = typeof (this.toolManager as any).localTimeContext === 'function'
-            ? (this.toolManager as any).localTimeContext() as string | undefined
-            : undefined;
-        this.messages.push({ role: 'user', content: now ? `[Local time: ${now}]\n${userText}` : userText });
+        // Deliberately no "[Local time: …]" context here: tried and measured
+        // 2026-12-05 on qwen3:30b-a3b-instruct — wherever the time went (before or
+        // after the question, an extra system message, a synthetic get_local_time
+        // result) the model started answering actions without calling their
+        // tools ("Timer ingesteld" with no set_timer, a door state with no
+        // lookup). The time stays a get_local_time call.
+        this.messages.push({ role: 'user', content: userText });
 
         try {
             for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
