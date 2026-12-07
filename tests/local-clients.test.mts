@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { WhisperClient } from '../src/llm/providers/local/whisper-client.mjs';
-import { OllamaClient, DEFAULT_NUM_CTX } from '../src/llm/providers/local/ollama-client.mjs';
+import { OllamaClient, DEFAULT_NUM_CTX, MAX_PREDICT_TOKENS } from '../src/llm/providers/local/ollama-client.mjs';
 import { MistralClient } from '../src/llm/providers/local/mistral-client.mjs';
 import { ClaudeClient, claudeModelOptions, toAnthropicMessages, DEFAULT_CLAUDE_MODEL } from '../src/llm/providers/local/claude-client.mjs';
 import { MistralSttClient } from '../src/llm/providers/local/mistral-stt-client.mjs';
@@ -210,7 +210,7 @@ describe('OllamaClient', () => {
         const client = new OllamaClient({ host: 'llm.local', port: 11434, model: 'qwen3' });
         fetchImpl = () => streamResponse([{ message: { role: 'assistant', content: 'ok' }, done: true }]);
         await client.chat([{ role: 'user', content: 'hi' }], []);
-        expect(JSON.parse(fetchCalls[0].init.body).options).toEqual({ num_ctx: DEFAULT_NUM_CTX });
+        expect(JSON.parse(fetchCalls[0].init.body).options).toEqual({ num_ctx: DEFAULT_NUM_CTX, num_predict: MAX_PREDICT_TOKENS });
     });
 
     it('honors a configured num_ctx', async () => {
@@ -218,6 +218,13 @@ describe('OllamaClient', () => {
         fetchImpl = () => streamResponse([{ message: { role: 'assistant', content: 'ok' }, done: true }]);
         await client.chat([{ role: 'user', content: 'hi' }], []);
         expect(JSON.parse(fetchCalls[0].init.body).options.num_ctx).toBe(16384);
+    });
+
+    it('turns thinking off: a spoken reply cannot wait for a reasoning phase', async () => {
+        const client = new OllamaClient({ host: 'llm.local', port: 11434, model: 'qwen3:8b' });
+        fetchImpl = () => streamResponse([{ message: { role: 'assistant', content: 'ok' }, done: true }]);
+        await client.chat([{ role: 'user', content: 'hi' }], []);
+        expect(JSON.parse(fetchCalls[0].init.body).think).toBe(false);
     });
 });
 

@@ -13,6 +13,7 @@ import { getPlayAcknowledgement } from "./instructions/music-instructions.mjs";
 import { getSearchAcknowledgement } from "./instructions/search-instructions.mjs";
 import { TypeSafeClient } from "./jev/typesafe-client.mjs";
 import { selectDevices, formatRanked, JevCandidate } from "./jev/jev-device-selector.mjs";
+import { SOUND_EXAMPLE_KEYS, normalizeSoundExampleKey, soundExampleCategory, soundExampleMatchesRequest } from "../helpers/sound-examples.mjs";
 import { JEV_ACTIONS, JEV_VALUE_ACTIONS, planJevWrite, capabilityValues, jevCandidates } from "./jev/jev-actions.mjs";
 
 type ToolHandler = (args: any) => Promise<any> | any;
@@ -28,6 +29,13 @@ interface ToolDefinition {
         additionalProperties: boolean;
     };
     handler: ToolHandler;
+    /**
+     * Optional: the tool's result already settles the turn. Returns the text to
+     * say (may be '') and the pipeline ends the turn without another LLM round.
+     * Only the local pipeline honours this — the realtime providers keep
+     * their own loop, where the model speaks after the tool result as usual.
+     */
+    finalReply?: (args: any, output: any) => string | undefined;
 }
 
 type ToolManagerEvents = { /* reserved */ };
@@ -132,6 +140,13 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
     ];
     private static readonly TIMER_TOOL_NAMES = ['set_timer', 'cancel_timer', 'get_timer'];
     private static readonly WEB_SEARCH_TOOL_NAMES = ['web_search'];
+    // "What does a cow sound like?" — real animal / instrument recordings,
+    // gated by `sound_examples_enabled` (default on). The device registers the
+    // player (setSoundExamplePlayer): it fetches the clip and splices it onto
+    // the end of this turn's reply, after the model's spoken lead-in.
+    private soundExamplesActive = false;
+    private soundExamplePlayer?: (key: string) => void;
+    private static readonly SOUND_EXAMPLE_TOOL_NAMES = ['play_sound_example'];
     // Jev (TypeSafe) mode swaps the fine-grained device tools below for the
     // single smart_home tool: the LLM says WHAT to do and describes WHICH
     // devices, Jev picks the devices, code does the write.
@@ -150,6 +165,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         websearch: ToolManager.WEB_SEARCH_TOOL_NAMES,
         shopping: ToolManager.SHOPPING_TOOL_NAMES,
         music: ToolManager.MUSIC_TOOL_NAMES,
+        sounds: ToolManager.SOUND_EXAMPLE_TOOL_NAMES,
     };
 
     /** Read a boolean-ish global setting ('true'/'false' strings included). */
@@ -255,7 +271,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
      * tool keeps failed=false (historical behavior: the model just relays the
      * error text).
      */
-    async execute(name: string, args: any): Promise<{ output: any; failed: boolean }> {
+    async execute(name: string, args: any): Promise<{ output: any; failed: boolean; finalReply?: string }> {
         const tool = this.tools.get(name);
         if (!tool) {
             return { output: { error: `Unknown tool: ${name}` }, failed: false };
@@ -290,7 +306,11 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
             }
         }
         try {
-            return { output: await tool.handler(args ?? {}), failed: false };
+            const output = await tool.handler(args ?? {});
+            const finalReply = tool.finalReply && output?.ok !== false
+                ? tool.finalReply(args ?? {}, output)
+                : undefined;
+            return finalReply === undefined ? { output, failed: false } : { output, failed: false, finalReply };
         } catch (err: any) {
             return { output: { error: String(err?.message ?? err) }, failed: true };
         }
@@ -620,11 +640,44 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.refreshTimerTools();
         this.refreshShoppingListTools();
         this.refreshMusicTools();
+        this.refreshSoundExampleTools();
     }
 
     /** Whether the weather tools are currently registered. */
     isWeatherActive(): boolean {
         return this.weatherActive;
+    }
+
+    /** Whether the play_sound_example tool is currently registered. */
+    areSoundExamplesActive(): boolean {
+        return this.soundExamplesActive;
+    }
+
+    /**
+     * Reconcile play_sound_example with the `sound_examples_enabled` setting
+     * (default on). Same contract as the other refreshes: returns the new
+     * active state so the device can restart the provider when it flips.
+     */
+    refreshSoundExampleTools(): boolean {
+        const active = ToolManager.boolSetting('sound_examples_enabled', true) && SOUND_EXAMPLE_KEYS.length > 0;
+        if (active === this.soundExamplesActive) return active;
+        if (active) {
+            this.registerSoundExampleTools();
+        } else {
+            for (const name of ToolManager.SOUND_EXAMPLE_TOOL_NAMES) this.unregisterTool(name);
+        }
+        this.soundExamplesActive = active;
+        this.logger.info(`Sound example tools ${active ? 'registered' : 'removed'}`);
+        return active;
+    }
+
+    /**
+     * Register the device's clip player: queues the clip to play right after
+     * the reply the model is about to speak. It returns at once — the clip
+     * loads in the background while the model writes its lead-in.
+     */
+    setSoundExamplePlayer(play: (key: string) => void): void {
+        this.soundExamplePlayer = play;
     }
 
     /** Whether the web_search tool is currently registered. */
@@ -706,6 +759,7 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.registerTimerTools();
         this.registerShoppingListTools();
         this.registerMusicTools();
+        this.registerSoundExampleTools();
     }
 
     /** Whether the Jev-backed smart_home tool replaces the device tools. */
@@ -856,7 +910,11 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
         this.registerTool({
             type: "function",
             name: "get_local_time",
-            description: "Get the current local time using the system's timezone and the user's preferred language locale. No parameters needed - automatically uses current location and language settings.",
+            // "ALWAYS call" because you do not know the time: qwen3:30b-a3b-instruct
+            // answered "Het is nu 14:32" at 09:02 without calling this (2026-12-05).
+            description: "ALWAYS call this for any question about the current time, date or day of the week: you do not know "
+                + "the time yourself, so never state one without calling this tool. Uses the Homey's timezone and the "
+                + "user's language. No parameters needed.",
             parameters: {
                 type: "object",
                 properties: {},
@@ -2012,6 +2070,76 @@ export class ToolManager extends (EventEmitter as new () => TypedEmitter<ToolMan
             }
         }
         return { ok: true, action, changed, already_set: already, failed };
+    }
+
+    private registerSoundExampleTools(): void {
+        this.registerTool({
+            type: "function",
+            name: "play_sound_example",
+            // The rule comes first on purpose: small local models (qwen3:8b,
+            // measured 2026-12-05) often answered "Dit is een gitaar:" WITHOUT
+            // calling this tool, which plays nothing. No literal example lead-in
+            // either: qwen3:30b-a3b-instruct-2507 just said the example sentence
+            // instead of calling (2 of 12 calls); "tool call ONLY, never text"
+            // is what made it call.
+            description: "ALWAYS call this tool when the user asks what an animal or a musical instrument sounds like, "
+                + "in any language (\"what sound does a cow make?\", \"hoe klinkt een gitaar?\", \"wie klingt eine Geige?\"). "
+                + "Only this tool makes a sound: a reply without calling it plays NOTHING, even if you announce the sound. "
+                + "Answer such a question with this tool call ONLY, never with text: the app speaks lead_in for you "
+                + "(a short line in the user's language naming the animal or instrument) and then plays the real "
+                + "recording. Never imitate or describe the sound yourself. "
+                + "Map names of the SAME animal or instrument to its key (guitar -> acoustic_guitar, calf -> cow, "
+                + "kitten -> cat, puppy -> dog, lamb -> sheep, hen -> chicken, fiddle -> violin, grand piano -> piano, "
+                + "sax -> saxophone), but never play a different one in its place (no tiger for a dinosaur): when "
+                + "there is no recording of what was asked, do not call the tool and say so.",
+            parameters: {
+                type: "object",
+                properties: {
+                    asked_in_english: { type: "string", description: "The ENGLISH word for what the user asked to hear, with an obvious mishearing corrected (e.g. \"calf\" for \"kalfje\", \"duck\" for \"eendje\", \"banjo\" for \"bagno\", \"dinosaur\")." },
+                    sound: { type: "string", enum: [...SOUND_EXAMPLE_KEYS] },
+                    lead_in: { type: "string", description: "Short lead-in spoken before the recording, in the user's language." },
+                },
+                required: ["asked_in_english", "sound", "lead_in"],
+                additionalProperties: false,
+            },
+            // The lead-in comes with the call, so the local pipeline can speak it
+            // and end the turn right away — a second LLM round only to say
+            // "Zo klinkt een viool:" cost 2-4 s on a local model (2026-12-05).
+            finalReply: (args: { lead_in?: string }) => String(args?.lead_in ?? '').trim(),
+            handler: async ({ sound, asked_in_english: asked }: { sound: string; asked_in_english?: string }) => {
+                const key = normalizeSoundExampleKey(sound);
+                if (!key) {
+                    return { ok: false, error: { code: "UNKNOWN_SOUND", message: `No recording for '${sound}'.` } };
+                }
+                // A stand-in is refused, not played: tell the user there is no recording.
+                if (!soundExampleMatchesRequest(key, asked)) {
+                    return {
+                        ok: false,
+                        error: {
+                            code: "NO_RECORDING",
+                            message: `'${asked}' was not accepted as '${key}'. If '${asked}' is the same animal or instrument in `
+                                + `another language, call play_sound_example again with asked_in_english set to the English name. Otherwise it is `
+                                + `something else: tell the user you have no recording of it.`,
+                        },
+                    };
+                }
+                if (!this.soundExamplePlayer) {
+                    return { ok: false, error: { code: "NOT_SUPPORTED", message: "This device cannot play sound examples." } };
+                }
+                try {
+                    this.soundExamplePlayer(key);
+                    return {
+                        ok: true,
+                        sound: key,
+                        category: soundExampleCategory(key),
+                        note: "Queued: it plays right after your reply. If you already said the lead-in, say nothing more.",
+                    };
+                } catch (error: any) {
+                    this.logger.error(`Sound example ${key} failed:`, error);
+                    return { ok: false, error: { code: "UNAVAILABLE", message: "The recording could not be played right now." } };
+                }
+            },
+        });
     }
 
     private registerWeatherTools(): void {

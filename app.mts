@@ -12,6 +12,8 @@ import { createLogger, setVerboseLogging } from './src/helpers/logger.mjs';
 import { configureRemoteLogFromSettings } from './src/helpers/remote-log.mjs';
 import { recordingRegistry } from './src/helpers/recording-registry.mjs';
 import { DiscoveryWatcher } from './src/helpers/discovery-watcher.mjs';
+import { soundExampleStore } from './src/helpers/sound-example-store.mjs';
+import { setSoundExampleStore } from './src/helpers/sound-examples.mjs';
 import homeyLogPkg from 'homey-log'; // requires "esModuleInterop": true in tsconfig
 const { Log } = homeyLogPkg;
 
@@ -34,6 +36,7 @@ export default class AiVoiceAssistantApp extends Homey.App implements AppService
   // process or a shared service is stored so onUninit can remove it again.
   private processListeners: Array<[event: string, handler: (...args: any[]) => void]> = [];
   private unsubscribeRemoteLog: (() => void) | null = null;
+  private unsubscribeSoundSync: (() => void) | null = null;
 
 
   /**
@@ -71,6 +74,22 @@ export default class AiVoiceAssistantApp extends Homey.App implements AppService
     await initAudioFolder();
     // Log dumps (Settings → Debug → Dump log) are ephemeral too.
     await initLogDumpFolder();
+
+    // Animal & instrument sounds: keep a local copy of every clip (and its
+    // Flow MP3) in /userdata/sound-examples, refreshed from GitHub when a file
+    // changed. Background and unawaited — a clip that is not synced yet is
+    // fetched from GitHub on demand. Once per app start, from the moment the
+    // feature is (or gets switched) on.
+    setSoundExampleStore(soundExampleStore);
+    let soundSyncStarted = false;
+    this.unsubscribeSoundSync = settingsManager.onGlobals((globals) => {
+      const v = globals.sound_examples_enabled as unknown;
+      const enabled = v !== false && v !== 'false';
+      if (enabled && !soundSyncStarted) {
+        soundSyncStarted = true;
+        void soundExampleStore.sync();
+      }
+    });
 
     // Debug tools (settings page → Debug). Both are passive until used: the
     // recording registry only holds entries while `debug_audio_enabled` is on,
@@ -110,6 +129,10 @@ export default class AiVoiceAssistantApp extends Homey.App implements AppService
     }
     this.processListeners = [];
 
+    if (this.unsubscribeSoundSync) {
+      this.unsubscribeSoundSync();
+      this.unsubscribeSoundSync = null;
+    }
     if (this.unsubscribeRemoteLog) {
       this.unsubscribeRemoteLog();
       this.unsubscribeRemoteLog = null;

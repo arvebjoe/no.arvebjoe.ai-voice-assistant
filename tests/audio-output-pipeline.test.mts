@@ -238,4 +238,127 @@ describe('AudioOutputPipeline', () => {
             expect(p.replies[0]).toEqual({ mode: 'announce', silent: true });
         });
     });
+
+    describe('appendAfterReply (sound examples)', () => {
+        it('feeds the queued clip into the segmenter after the reply, just before the flush', async () => {
+            const p = makePipeline();
+            const calls: string[] = [];
+            vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { calls.push(`feed:${b[0]}`); });
+            vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => { calls.push('flush'); });
+            p.pipeline.beginTurn('announce');
+            p.pipeline.feed(chunk(1));          // the model's lead-in
+            p.pipeline.appendAfterReply(chunk(9)); // the clip, queued mid-reply
+            p.pipeline.feed(chunk(2));
+            p.pipeline.flush();
+            await tick();
+            expect(calls).toEqual(['feed:1', 'feed:2', 'feed:9', 'flush']);
+
+            // Consumed: a second flush does not replay it.
+            calls.length = 0;
+            p.pipeline.flush();
+            expect(calls).toEqual(['flush']);
+        });
+
+        it('waits for a clip that is still loading, then appends it', async () => {
+            const p = makePipeline();
+            const calls: string[] = [];
+            vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { calls.push(`feed:${b[0]}`); });
+            vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => { calls.push('flush'); });
+            let resolve!: (b: Buffer) => void;
+            p.pipeline.appendAfterReply(new Promise<Buffer>((r) => { resolve = r; }));
+            p.pipeline.feed(chunk(1));
+            p.pipeline.flush();
+            await tick();
+            expect(calls).toEqual(['feed:1']); // reply held until the clip is there
+            resolve(chunk(9));
+            await tick();
+            expect(calls).toEqual(['feed:1', 'feed:9', 'flush']);
+        });
+
+        it('never loses the reply: a failed or late clip is skipped', async () => {
+            const saved = AudioOutputPipeline.AFTER_REPLY_WAIT_MS;
+            AudioOutputPipeline.AFTER_REPLY_WAIT_MS = 20;
+            try {
+                const p = makePipeline();
+                const calls: string[] = [];
+                vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { calls.push(`feed:${b[0]}`); });
+                vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => { calls.push('flush'); });
+                p.pipeline.appendAfterReply(Promise.reject(new Error('offline')));
+                p.pipeline.appendAfterReply(new Promise<Buffer>(() => { /* never */ }));
+                p.pipeline.appendAfterReply(chunk(9));
+                p.pipeline.flush();
+                await tick(40);
+                expect(calls).toEqual(['feed:9', 'flush']);
+                expect(p.logger.error).toHaveBeenCalled();
+            } finally {
+                AudioOutputPipeline.AFTER_REPLY_WAIT_MS = saved;
+            }
+        });
+
+        it('does not flush when the turn is aborted while waiting for the clip', async () => {
+            const p = makePipeline();
+            const flush = vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => {});
+            let resolve!: (b: Buffer) => void;
+            p.pipeline.appendAfterReply(new Promise<Buffer>((r) => { resolve = r; }));
+            p.pipeline.flush();
+            p.pipeline.abort();
+            resolve(chunk(9));
+            await tick();
+            expect(flush).not.toHaveBeenCalled();
+        });
+
+        it('drops a queued clip on abort and on the next beginTurn', async () => {
+            const p = makePipeline();
+            const fed: number[] = [];
+            vi.spyOn(p.pipeline.segmenter, 'feed').mockImplementation(async (b: Buffer) => { fed.push(b[0]); });
+            vi.spyOn(p.pipeline.segmenter, 'flush').mockImplementation(() => {});
+            p.pipeline.appendAfterReply(chunk(7));
+            p.pipeline.abort();
+            p.pipeline.flush();
+            p.pipeline.appendAfterReply(chunk(8));
+            p.pipeline.beginTurn('announce');
+            p.pipeline.flush();
+            await tick();
+            expect(fed).toEqual([]);
+        });
+
+        it('rides the in-band path as a separate tail, not inside the reply PCM', async () => {
+            const p = makePipeline();
+            p.pipeline.beginTurn('inband');
+            const lead = Buffer.alloc(24_000 * 2, 0x10); // 0.5 s of non-silent PCM
+            const clip = Buffer.alloc(24_000 * 2, 0x20);
+            p.pipeline.feed(lead);
+            p.pipeline.appendAfterReply(clip);
+            p.pipeline.flush();
+            await tick(5);
+            expect(p.replies).toHaveLength(1);
+            const { pcm, tail } = p.replies[0];
+            expect(pcm.includes(0x20)).toBe(false);
+            expect(tail).toEqual([clip]);
+        });
+
+        it('builds an MP3 reply from the encoded lead-in plus the clip\'s cached MP3', async () => {
+            const p = makePipeline();
+            const lead = Buffer.alloc(480, 0x10);
+            const clip = Buffer.alloc(960, 0x20);
+            const first = await p.pipeline.buildReplyFile(lead, { format: 'mp3', sampleRate: 24_000, tail: [clip] });
+            // Passthrough encoders: the file is the lead-in then the clip, in order.
+            expect(p.built[0]).toEqual(Buffer.concat([lead, clip]));
+            expect(first.playbackMs).toBe(Math.round((480 + 960) / 48));
+            expect(p.encoderCalls).toEqual(['mp3', 'mp3']);
+
+            // Same clip again: only the lead-in is encoded.
+            await p.pipeline.buildReplyFile(lead, { format: 'mp3', sampleRate: 24_000, tail: [clip] });
+            expect(p.encoderCalls).toEqual(['mp3', 'mp3', 'mp3']);
+        });
+
+        it('splices the tail into the PCM for FLAC (FLAC streams do not concatenate)', async () => {
+            const p = makePipeline();
+            const lead = Buffer.alloc(480, 0x10);
+            const clip = Buffer.alloc(960, 0x20);
+            await p.pipeline.buildReplyFile(lead, { tail: [clip] });
+            expect(p.encoderCalls).toEqual(['flac']);
+            expect(p.built[0]).toEqual(Buffer.concat([lead, clip]));
+        });
+    });
 });

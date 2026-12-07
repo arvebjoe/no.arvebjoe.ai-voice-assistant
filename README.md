@@ -31,6 +31,9 @@ just speak naturally:
   by voice* in the app settings if you want it, and even then only one lock can be unlocked per
   command.
 * **Ask about the weather** — current conditions and forecasts for your location.
+* **Hear animals and instruments** — *"what sound does a cow make?"*, *"what does a cello sound
+  like?"*. The assistant says a short line and then plays a real recording. It knows about 45 animals
+  and 65 instruments, from accordion to xylophone.
 * **Ask the time & date** — answered from your Homey's local time and timezone.
 * **Set timers & alarms** — *"set a 10 minute timer"*, *"wake me at 7"*. The device counts down on
   its LED ring and chimes when time's up; cancel or check it by voice.
@@ -493,6 +496,12 @@ loaded at all: no tools, no prompt text, no cost.
   confirmation above 10 devices). Available matcher: **Jev**, TypeSafe AI's fast decision model
   (needs a [TypeSafe AI](https://typesafe.ai) API key).
 * **Weather** — current weather, forecast, rain and outside-light questions (on by default).
+* **Animal & instrument sounds** — real recordings played after *"what sound does a … make?"* /
+  *"what does a … sound like?"* (on by default). At app start the clips are copied from this
+  repository onto the Homey (about 25 MB, with a ready-made MP3 of each for Flow speakers), and
+  only clips that changed are fetched again on later starts. The assistant answers in one go: it
+  says a short line and the recording follows. It does not play a different animal or
+  instrument in place of one it has no recording of.
 * **Timers & alarms** — countdown timers/alarms on devices whose firmware supports them
   (on by default).
 * **Shopping list** *(opt-in)* — enter your Bring! account e-mail and password to let the
@@ -836,6 +845,11 @@ It bundles the following third-party libraries, each under its own license:
 | [`@google/genai`](https://github.com/googleapis/js-genai) | Apache-2.0 | Gemini Live provider |
 | [`ws`](https://github.com/websockets/ws), [`uuid`](https://github.com/uuidjs/uuid), [`varint`](https://github.com/chrisdickinson/varint) | MIT | WebSockets, ids, varint framing |
 | [`homey-api`](https://www.npmjs.com/package/homey-api), [`homey-lib`](https://www.npmjs.com/package/homey-lib), [`homey-log`](https://www.npmjs.com/package/homey-log) | Athom | Homey platform SDK |
+
+The animal and instrument recordings in [`.sounds/examples/`](./.sounds/examples/) come from
+Wikimedia Commons under their own free licenses (CC0, public domain, CC BY and CC BY-SA). They were
+trimmed and loudness-normalized. Per-file authors, licenses and source links are in
+[`.sounds/examples/CREDITS.md`](./.sounds/examples/CREDITS.md).
 
 `@breezystack/lamejs` is a JavaScript port of the **LAME MP3 encoder**
 (<https://lame.sourceforge.io/>) and is covered by the LGPL. It is used unmodified, as a separate

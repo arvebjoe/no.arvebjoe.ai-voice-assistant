@@ -10,6 +10,7 @@ import { resamplePcm16Mono } from "../../helpers/wav.mjs";
 import { settingsManager, GlobalSettings } from "../../settings/settings-manager.mjs";
 import { isBlankOrHallucinatedTranscript } from "../transcript-hallucinations.mjs";
 import { SimpleVad } from "./local/simple-vad.mjs";
+import { RepeatFilter } from "./local/repeat-filter.mjs";
 import { ISttClient, ISttStream } from "./local/stt-client.mjs";
 import { ITtsClient } from "./local/tts-client.mjs";
 import { WhisperClient, LocalSttConfig } from "./local/whisper-client.mjs";
@@ -800,26 +801,39 @@ export class LocalPipelineProvider extends (EventEmitter as new () => TypedEmitt
             : null;
 
         const thinkFilter = new ThinkTagFilter();
+        // A lead-in spoken alongside a tool call is often repeated verbatim in
+        // the round after the tool result; say it once (see RepeatFilter).
+        const repeatFilter = new RepeatFilter();
         let fullReply = '';
         const onDelta = (rawDelta: string) => {
-            const delta = thinkFilter.feed(rawDelta);
+            const unthought = thinkFilter.feed(rawDelta);
+            if (!unthought) return;
+            const delta = repeatFilter.feed(unthought);
             if (!delta) return;
             fullReply += delta;
             this.emit(mode === 'audio' ? "transcript.delta" : "text.delta", delta);
             speaker?.feed(delta);
         };
 
+        // Deliberately no "[Local time: …]" context here: tried and measured
+        // 2026-12-05 on qwen3:30b-a3b-instruct — wherever the time went (before or
+        // after the question, an extra system message, a synthetic get_local_time
+        // result) the model started answering actions without calling their
+        // tools ("Timer ingesteld" with no set_timer, a door state with no
+        // lookup). The time stays a get_local_time call.
         this.messages.push({ role: 'user', content: userText });
 
         try {
             for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
                 const system: ChatMessage = { role: 'system', content: this.instructionState.text };
+                repeatFilter.beginRound();
                 const { content, toolCalls } = await this.llm.chat(
                     [system, ...this.messages],
                     tools,
                     onDelta,
                     abort.signal,
                 );
+                repeatFilter.endRound();
 
                 if (!toolCalls.length || round === MAX_TOOL_ROUNDS) {
                     this.messages.push({ role: 'assistant', content });
@@ -827,9 +841,13 @@ export class LocalPipelineProvider extends (EventEmitter as new () => TypedEmitt
                 }
 
                 this.messages.push({ role: 'assistant', content, toolCalls });
+                // When EVERY call in the round settles the turn (finalReply), say
+                // that text and stop: no further LLM round just to phrase it.
+                const finals: string[] = [];
                 for (const call of toolCalls) {
                     this.emit("tool.called", { callId: call.id, name: call.name, args: call.args });
-                    const { output } = await this.toolManager.execute(call.name, call.args);
+                    const { output, finalReply } = await this.toolManager.execute(call.name, call.args);
+                    if (finalReply !== undefined) finals.push(finalReply);
                     this.emit("tool.completed", { callId: call.id, name: call.name, result: output });
                     this.messages.push({
                         role: 'tool',
@@ -837,6 +855,16 @@ export class LocalPipelineProvider extends (EventEmitter as new () => TypedEmitt
                         toolName: call.name,
                         content: typeof output === 'string' ? output : JSON.stringify(output ?? {}),
                     });
+                }
+                if (finals.length === toolCalls.length) {
+                    const text = finals.filter(Boolean).join(' ');
+                    // Through the same filters as model text: a lead-in the model
+                    // already spoke alongside the call is not said twice.
+                    repeatFilter.beginRound();
+                    if (text) onDelta(text);
+                    repeatFilter.endRound();
+                    this.messages.push({ role: 'assistant', content: text });
+                    break;
                 }
             }
 

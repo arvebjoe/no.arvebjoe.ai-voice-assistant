@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ToolManager } from '../src/llm/tool-manager.mjs';
 import { computeFeatureCosts } from '../src/settings/feature-costs.mjs';
 import { MockHomey } from './mocks/mock-homey.mjs';
@@ -128,9 +128,9 @@ describe('computeFeatureCosts', () => {
         weatherHelper: mockWeatherHelper,
     });
 
-    it('returns all six features with plausible, code-derived token counts', async () => {
+    it('returns all seven features with plausible, code-derived token counts', async () => {
         const report = await computeFeatureCosts(services(), 'en', 'English');
-        expect(report.features.map((f) => f.id)).toEqual(['smart', 'weather', 'timers', 'shopping', 'music', 'websearch']);
+        expect(report.features.map((f) => f.id)).toEqual(['smart', 'weather', 'timers', 'shopping', 'music', 'websearch', 'sounds']);
         const byId = Object.fromEntries(report.features.map((f) => [f.id, f]));
 
         // Base: prompt + core tools, both nonzero and the biggest single block.
@@ -167,5 +167,68 @@ describe('computeFeatureCosts', () => {
         const byId = Object.fromEntries(report.features.map((f) => [f.id, f]));
         expect(byId.weather.tools).toBeGreaterThan(100);
         expect(byId.shopping.tools).toBeGreaterThan(100);
+    });
+});
+
+describe('play_sound_example', () => {
+    const run = (tm: ToolManager, args: any) => (tm.getToolHandlers() as any).play_sound_example(args);
+
+    it('is on by default and removed by sound_examples_enabled=false', () => {
+        expect(toolNames(makeToolManager())).toContain('play_sound_example');
+        mockHomey.setMockSetting('sound_examples_enabled', false);
+        settingsManager.refreshGlobals();
+        const tm = makeToolManager();
+        expect(toolNames(tm)).not.toContain('play_sound_example');
+        expect(tm.areSoundExamplesActive()).toBe(false);
+    });
+
+    it('sends the catalogue as an enum', () => {
+        const def = makeToolManager().getToolDefinitions().find((d) => d.name === 'play_sound_example')!;
+        expect(def.parameters.properties.sound.enum).toContain('cow');
+        expect(def.parameters.properties.sound.enum).toContain('xylophone');
+    });
+
+    it('hands the normalized key to the device player without waiting for the load', async () => {
+        const tm = makeToolManager();
+        const player = vi.fn();
+        tm.setSoundExamplePlayer(player);
+        const result = await run(tm, { sound: 'Cows' });
+        expect(player).toHaveBeenCalledWith('cow');
+        expect(result).toMatchObject({ ok: true, sound: 'cow', category: 'animals' });
+    });
+
+    it('settles the turn with the lead-in (execute -> finalReply), but not when it fails', async () => {
+        const tm = makeToolManager();
+        tm.setSoundExamplePlayer(() => {});
+        expect(await tm.execute('play_sound_example', { sound: 'cow', lead_in: ' Zo klinkt een koe: ' }))
+            .toMatchObject({ failed: false, finalReply: 'Zo klinkt een koe:' });
+        const unknown = await tm.execute('play_sound_example', { sound: 'unicorn', lead_in: 'Zo klinkt een eenhoorn:' });
+        expect(unknown.finalReply).toBeUndefined();
+        expect(unknown.output).toMatchObject({ ok: false });
+    });
+
+    it('requires asked_in_english + lead_in, so models put both in the call', () => {
+        const def = makeToolManager().getToolDefinitions().find((d) => d.name === 'play_sound_example')!;
+        expect(def.parameters.required).toEqual(['asked_in_english', 'sound', 'lead_in']);
+    });
+
+    it('refuses a stand-in (dinosaur -> dolphin) instead of playing it', async () => {
+        const tm = makeToolManager();
+        const player = vi.fn();
+        tm.setSoundExamplePlayer(player);
+        const r = await tm.execute('play_sound_example', { asked_in_english: 'dinosaur', sound: 'dolphin', lead_in: 'Een dinosaurus:' });
+        expect(r.output).toMatchObject({ ok: false, error: { code: 'NO_RECORDING' } });
+        expect(r.finalReply).toBeUndefined(); // the model gets a round to say so
+        expect(player).not.toHaveBeenCalled();
+        const ok = await tm.execute('play_sound_example', { asked_in_english: 'calf', sound: 'cow', lead_in: 'Zo klinkt een kalf:' });
+        expect(ok.finalReply).toBe('Zo klinkt een kalf:');
+    });
+
+    it('fails softly: unknown sound, no player, or a load error', async () => {
+        const tm = makeToolManager();
+        expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'NOT_SUPPORTED' } });
+        tm.setSoundExamplePlayer(() => { throw new Error('no audio output'); });
+        expect(await run(tm, { sound: 'unicorn' })).toMatchObject({ ok: false, error: { code: 'UNKNOWN_SOUND' } });
+        expect(await run(tm, { sound: 'cow' })).toMatchObject({ ok: false, error: { code: 'UNAVAILABLE' } });
     });
 });

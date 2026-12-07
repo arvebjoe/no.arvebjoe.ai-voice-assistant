@@ -665,6 +665,7 @@
           <option value="smart">Smart home control</option>
           <option value="matching">Device matching</option>
           <option value="weather">Weather</option>
+          <option value="sounds">Animal &amp; instrument sounds</option>
           <option value="timers">Timers &amp; alarms</option>
           <option value="shopping">Shopping list</option>
           <option value="music">Music</option>
@@ -1365,6 +1366,31 @@
         </div>
       </section>
 
+      <!-- ===================== Animal & instrument sounds ===================== -->
+      <section class="section" data-section="sounds">
+        <div class="card">
+          <div class="feature-head">
+            <div>
+              <div class="feature-title">Animal &amp; instrument sounds</div>
+              <div class="feature-sub">Real recordings, played on request</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="sound_examples_enabled" aria-label="Enable animal and instrument sounds" />
+              <span class="knob"></span>
+            </label>
+          </div>
+          <div class="costline">
+            <span class="lbl">Cost on every request</span>
+            <span class="val"><span data-cost-val="sounds">—</span> <span class="split" data-cost-split="sounds"></span></span>
+          </div>
+          <div class="feature-body" data-feature-body="sounds">
+            <div class="note">Ask "what sound does a cow make?" or "what does a cello sound like?" and the assistant
+              plays a real recording after its answer. Covers about 45 animals and 65 instruments. The recordings
+              are freely licensed clips from Wikimedia Commons, copied onto your Homey when the app starts. No API key needed.</div>
+          </div>
+        </div>
+      </section>
+
       <!-- ========================= Timers & alarms ========================= -->
       <section class="section" data-section="timers">
         <div class="card">
@@ -1784,6 +1810,7 @@
       var FEATURES = [
         { id: "smart", name: "Smart home control", always: true },
         { id: "weather", name: "Weather", checkbox: "weather_enabled" },
+        { id: "sounds", name: "Animal & instrument sounds", checkbox: "sound_examples_enabled" },
         { id: "timers", name: "Timers & alarms", checkbox: "timers_enabled" },
         { id: "shopping", name: "Shopping list", checkbox: "bring_enabled" },
         { id: "music", name: "Music", checkbox: "music_assistant_enabled" },
@@ -2476,6 +2503,7 @@
         });
       }
       loadBoolSetting("weather_enabled", true);
+      loadBoolSetting("sound_examples_enabled", true);
       loadBoolSetting("timers_enabled", true);
       // Security gate, default OFF: unlocking by voice must be opted into.
       loadBoolSetting("allow_unlock_via_voice", false);
@@ -3068,6 +3096,7 @@
           ["web_search_max_attempts", parseInt(document.getElementById("web_search_max_attempts").value, 10)],
           // Weather + timers feature gates
           ["weather_enabled", document.getElementById("weather_enabled").checked],
+          ["sound_examples_enabled", document.getElementById("sound_examples_enabled").checked],
           ["timers_enabled", document.getElementById("timers_enabled").checked],
           // Security gate: unlocking by voice (default off)
           ["allow_unlock_via_voice", document.getElementById("allow_unlock_via_voice").checked],

@@ -24,7 +24,7 @@ const CHARS_PER_TOKEN: Record<string, number> = {
 const TOOL_CHARS_PER_TOKEN = 3.8;
 
 export interface FeatureCost {
-    id: 'smart' | 'weather' | 'timers' | 'shopping' | 'music' | 'websearch';
+    id: 'smart' | 'weather' | 'timers' | 'shopping' | 'music' | 'websearch' | 'sounds';
     /** Approx. tokens of the feature's instruction block (0 = tools only). */
     instructions: number;
     /** Approx. tokens of the feature's tool definitions (JSON). */
@@ -88,7 +88,7 @@ export async function computeFeatureCosts(
     for (const [feature, names] of Object.entries(ToolManager.FEATURE_TOOLS)) {
         for (const name of names) featureOfTool.set(name, feature);
     }
-    const toolChars: Record<string, number> = { smart: 0, weather: 0, timers: 0, shopping: 0, music: 0, websearch: 0 };
+    const toolChars: Record<string, number> = { smart: 0, weather: 0, timers: 0, shopping: 0, music: 0, websearch: 0, sounds: 0 };
     for (const def of tm.getToolDefinitions()) {
         const feature = featureOfTool.get(def.name) ?? 'smart';
         toolChars[feature] += JSON.stringify(def).length;
@@ -110,6 +110,7 @@ export async function computeFeatureCosts(
             feature('shopping', shoppingInstrChars),
             feature('music', musicInstrChars),
             feature('websearch', 0),
+            feature('sounds', 0),
         ],
     };
 }

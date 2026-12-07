@@ -236,6 +236,47 @@ describe('LocalPipelineProvider', () => {
         expect(JSON.parse(toolMsg.content)).toEqual({ ok: true, now: '12:00' });
     });
 
+    it('ends the turn without a second LLM round when the tool settles it (finalReply)', async () => {
+        llmChat.mockImplementationOnce(async () => ({
+            content: '',
+            toolCalls: [{ id: 'snd1', name: 'play_sound_example', args: { sound: 'violin', lead_in: 'Zo klinkt een viool:' } }],
+        }));
+        const exec = vi.spyOn(toolManager, 'execute').mockResolvedValueOnce(
+            { output: { ok: true, sound: 'violin' }, failed: false, finalReply: 'Zo klinkt een viool:' } as any);
+        const said: string[] = [];
+        (provider as any).on('transcript.delta', (d: string) => said.push(d));
+        const done = once(provider, 'response.done');
+
+        feedAll(provider, speech(600));
+        feedAll(provider, silence(900));
+        await done;
+        exec.mockRestore();
+
+        expect(llmChat).toHaveBeenCalledTimes(1);
+        expect(said.join('')).toBe('Zo klinkt een viool:');
+        expect(ttsSynthesize).toHaveBeenCalledWith('Zo klinkt een viool:', expect.anything());
+    });
+
+    it('does not say a finalReply twice when the model already spoke it with the call', async () => {
+        llmChat.mockImplementationOnce(async (_m: any[], _t: any[], onDelta?: (d: string) => void) => {
+            onDelta?.('Zo klinkt een viool:');
+            return { content: 'Zo klinkt een viool:', toolCalls: [{ id: 'snd1', name: 'play_sound_example', args: { sound: 'violin' } }] };
+        });
+        const exec = vi.spyOn(toolManager, 'execute').mockResolvedValueOnce(
+            { output: { ok: true }, failed: false, finalReply: 'Zo klinkt een viool:' } as any);
+        const said: string[] = [];
+        (provider as any).on('transcript.delta', (d: string) => said.push(d));
+        const done = once(provider, 'response.done');
+
+        feedAll(provider, speech(600));
+        feedAll(provider, silence(900));
+        await done;
+        exec.mockRestore();
+
+        expect(llmChat).toHaveBeenCalledTimes(1);
+        expect(said.join('')).toBe('Zo klinkt een viool:');
+    });
+
     it('keeps conversation context across turns and clears it on resetConversation()', async () => {
         // response.done is emitted just before the provider returns to 'idle';
         // give the turn's async tail a tick before starting the next one (a real
